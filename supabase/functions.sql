@@ -624,7 +624,7 @@ begin
         when s.pay_date is null then 'no_pay_date'
         when p.bank_account is null or p.bank_account !~ '^\d{6,16}$' or coalesce(p.bank_code, '') !~ '^\d{3}$' then 'bad_account'
         when exists (select 1 from public.data_issues i where i.person_id = p.id and i.code = 'bank_changed' and not i.resolved) then 'bank_pending'
-        when btrim(regexp_replace(coalesce(p.bank_account_name, ''), '[（(].*$', '')) <> p.name then 'payee_mismatch'
+        when not public.payee_is_self(p.name, p.bank_account_name) then 'payee_mismatch'
         else null end) order by p.name)
     from public.payslips s join public.people p on p.id = s.person_id
     where s.event_id = p_event and s.status = 'published' and s.relation = 'employment' and s.pay_method = 'transfer'), '[]'::jsonb),
@@ -2919,19 +2919,28 @@ CREATE OR REPLACE FUNCTION public.payee_name_norm(t text)
  IMMUTABLE
  SET search_path TO ''
 AS $function$
--- 戶名比對用：去空白、全形括號與加減號轉半形、去掉造字說明的括號（內含 + 或 -，例如「(女+予)」）、去掉中文名後面附的英文拼音
-  select regexp_replace(regexp_replace(translate(regexp_replace(coalesce(t, ''), '\s', '', 'g'), '（）＋－−—', '()+---'),
-    '\([^()]*[+-][^()]*\)', '', 'g'), '(?<=[^\x01-\x7f])[A-Za-z.,''-]+$', '');
+-- 戶名比對用：全形括號與加減號轉半形，只去掉嚴格的造字說明括號（每一項都是單一個中文字、以 + 或 - 連接，例如「(女+予)」「(芝-之+凡)」），再去空白
+  select regexp_replace(regexp_replace(translate(coalesce(t, ''), '（）＋－−—', '()+---'),
+    '\(\s*[^\x01-\x7f()+\s-](\s*[+-]\s*[^\x01-\x7f()+\s-])+\s*\)', '', 'g'), '\s', '', 'g');
 $function$
 ;
 CREATE OR REPLACE FUNCTION public.payee_is_self(p_name text, p_account_name text)
  RETURNS boolean
- LANGUAGE sql
+ LANGUAGE plpgsql
  IMMUTABLE
  SET search_path TO ''
 AS $function$
-  select public.payee_name_norm(p_name) <> '' and public.payee_name_norm(p_name) = public.payee_name_norm(p_account_name);
-$function$
+-- 戶名是否為本人：正規化後完全相同；或中文戶名與姓名相同、後面以空白隔開附英文拼音（每個字至少兩個字母，字數等於中文姓名字數或多一個英文名）
+declare v_n text := public.payee_name_norm(p_name); v_m text[]; v_words int;
+begin
+  if v_n = '' then return false; end if;
+  if v_n = public.payee_name_norm(p_account_name) then return true; end if;
+  if v_n !~ '^[^\x01-\x7f]+$' then return false; end if;
+  v_m := regexp_match(btrim(translate(coalesce(p_account_name, ''), '（）＋－−—', '()+---')), '^(.*[^\x01-\x7f])\s+([A-Za-z]{2,}(?:[\s-]+[A-Za-z]{2,})*)$');
+  if v_m is null or public.payee_name_norm(v_m[1]) <> v_n then return false; end if;
+  v_words := (select count(*) from regexp_matches(v_m[2], '[A-Za-z]{2,}', 'g'));
+  return v_words between char_length(v_n) and char_length(v_n) + 1;
+end $function$
 ;
 revoke all on function public.payee_name_norm(text) from public, anon, authenticated;
 revoke all on function public.payee_is_self(text, text) from public, anon, authenticated;

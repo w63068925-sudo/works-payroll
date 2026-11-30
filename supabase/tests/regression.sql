@@ -1043,10 +1043,12 @@ begin
 
   -- 52：戶名比對容許造字說明括號、全形符號、空白與附加英文拼音；其他差異（別人、備註、字不同）仍算非本人
   if not (public.payee_is_self('王芃方', '王芃(芝-之+凡)方') and public.payee_is_self('林妤', '林妤（女＋予）') and public.payee_is_self('張政勲', '張政勲(動+杰−木)')
-     and public.payee_is_self('陳耀永', '陳耀永 DAVID CHEN') and public.payee_is_self('王小美', ' 王小美 ')) then fails := fails || ' [52a tolerant]'; end if;
+     and public.payee_is_self('陳耀永', '陳耀永 DAVID CHEN YAO YONG') and public.payee_is_self('黄巧', '(昔-日+田+八)黄巧') and public.payee_is_self('王小美', ' 王小美 ')) then fails := fails || ' [52a tolerant]'; end if;
   if public.payee_is_self('王小明', '李大華（母親）') or public.payee_is_self('王小明', '王小明(已提前撥款)') or public.payee_is_self('吳啓明', '吳啟明')
-     or public.payee_is_self('林小雲', 'LIN XIAO YUN') or public.payee_is_self('', '') or public.payee_is_self('王小明', '王小明(媽媽+爸爸)王大') then fails := fails || ' [52b strict]'; end if;
-  if has_function_privilege('anon', 'public.payee_is_self(text,text)', 'execute') then fails := fails || ' [52c grants]'; end if;
+     or public.payee_is_self('林小雲', 'LIN XIAO YUN') or public.payee_is_self('', '') or public.payee_is_self('王小明', '王小明(媽媽+爸爸)王大')
+     or public.payee_is_self('王小明', '王小明(媽媽+爸爸)') or public.payee_is_self('王小明', '王小明（媽媽＋爸爸）') or public.payee_is_self('王小明', '王小明A')
+     or public.payee_is_self('王小明', '王小明-') or public.payee_is_self('王小明', '王小明 MOM') or public.payee_is_self('王小明', '王小明 MOM DAD AUNT UNCLE BOB') then fails := fails || ' [52b strict]'; end if;
+  if has_function_privilege('anon', 'public.payee_is_self(text,text)', 'execute') or has_function_privilege('authenticated', 'public.payee_is_self(text,text)', 'execute') then fails := fails || ' [52c grants]'; end if;
 
   if fails = '' then raise exception 'PASS 全部 52 組測試通過'; else raise exception 'FAIL%', fails; end if;
 end $$;
