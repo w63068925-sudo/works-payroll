@@ -1050,15 +1050,27 @@ begin
      or public.payee_is_self('王小明', '王小明-') or public.payee_is_self('王小明', '王小明 MOM') or public.payee_is_self('王小明', '王小明 MOM DAD AUNT UNCLE BOB') then fails := fails || ' [52b strict]'; end if;
   if has_function_privilege('anon', 'public.payee_is_self(text,text)', 'execute') or has_function_privilege('authenticated', 'public.payee_is_self(text,text)', 'execute') then fails := fails || ' [52c grants]'; end if;
 
-  -- 53：今日現場只留昨天「還沒下班的跨夜班」的活動；昨天結束的白天班活動不算
-  declare e53a uuid; e53b uuid; d53 date := (now() at time zone 'Asia/Taipei')::date - 1; ov53 jsonb;
+  -- 53：今日現場只留昨天「還沒下班的跨夜班」的活動；昨天結束的白天班與已下班的跨夜班不算；清單判斷與今日權限的存取判斷一致
+  declare e53a uuid; e53b uuid; e53c uuid; d53 date := (now() at time zone 'Asia/Taipei')::date - 1; t53 time := (now() at time zone 'Asia/Taipei')::time;
+    ov53 jsonb; stok53 text := encode(extensions.gen_random_bytes(16), 'hex'); x53 uuid;
   begin
     insert into public.events(employer_id, name, start_date, end_date) select id, '回歸53白天', d53 - 1, d53 from public.employers order by created_at limit 1 returning id into e53a;
-    insert into public.events(employer_id, name, start_date, end_date) select id, '回歸53跨夜', d53, d53 from public.employers order by created_at limit 1 returning id into e53b;
-    insert into public.shifts(event_id, work_date, start_time, end_time, headcount) values (e53a, d53, '10:00', '18:00', 1), (e53b, d53, '23:59', '23:58', 1);
+    insert into public.events(employer_id, name, start_date, end_date) select id, '回歸53跨夜未下班', d53, d53 from public.employers order by created_at limit 1 returning id into e53b;
+    insert into public.events(employer_id, name, start_date, end_date) select id, '回歸53跨夜已下班', d53, d53 from public.employers order by created_at limit 1 returning id into e53c;
+    insert into public.shifts(event_id, work_date, start_time, end_time, headcount) values (e53a, d53, '10:00', '18:00', 1);
+    -- 依執行當下產生：未下班的結束時間在現在之後，已下班的在現在之前（接近午夜或剛過午夜時跳過該項）
+    if t53 < '23:50' then insert into public.shifts(event_id, work_date, start_time, end_time, headcount) values (e53b, d53, '23:59', (t53 + interval '5 minutes')::time, 1); end if;
+    if t53 > '00:10' then insert into public.shifts(event_id, work_date, start_time, end_time, headcount) values (e53c, d53, '23:59', (t53 - interval '5 minutes')::time, 1); end if;
+    insert into public.admin_roles(name, perms) values ('回歸53今日', array['today']);
+    insert into public.admins(username, password_hash, role_id) values ('regression-today53', 'x', (select id from public.admin_roles where name = '回歸53今日'));
+    insert into public.admin_sessions(token_hash, admin_id, expires_at) select encode(extensions.digest(stok53, 'sha256'), 'hex'), id, now() + interval '1 hour' from public.admins where username = 'regression-today53';
     ov53 := public.admin_overview(atok);
     if (select (x->>'overnight_live')::boolean from jsonb_array_elements(ov53->'events') x where x->>'id' = e53a::text) is not false then fails := fails || ' [53a day shift not live]'; end if;
-    if (select (x->>'overnight_live')::boolean from jsonb_array_elements(ov53->'events') x where x->>'id' = e53b::text) is not true then fails := fails || ' [53b overnight live]'; end if;
+    if t53 < '23:50' and (select (x->>'overnight_live')::boolean from jsonb_array_elements(ov53->'events') x where x->>'id' = e53b::text) is not true then fails := fails || ' [53b overnight live]'; end if;
+    if t53 > '00:10' and (select (x->>'overnight_live')::boolean from jsonb_array_elements(ov53->'events') x where x->>'id' = e53c::text) is not false then fails := fails || ' [53c overnight ended]'; end if;
+    foreach x53 in array array[e53a, e53b, e53c] loop
+      if (select (x->>'overnight_live')::boolean from jsonb_array_elements(ov53->'events') x where x->>'id' = x53::text) is distinct from public.admin_event_scope_ok(stok53, x53) then fails := fails || ' [53d list vs access]'; end if;
+    end loop;
   end;
 
   if fails = '' then raise exception 'PASS 全部 53 組測試通過'; else raise exception 'FAIL%', fails; end if;
