@@ -685,7 +685,7 @@ begin
 end $function$
 ;
 
-CREATE OR REPLACE FUNCTION public.admin_person(p_token text, p_id uuid)
+CREATE OR REPLACE FUNCTION public.admin_person_core(p_token text, p_id uuid)
  RETURNS jsonb
  LANGUAGE plpgsql
  STABLE SECURITY DEFINER
@@ -1192,7 +1192,7 @@ begin
     get diagnostics v_n = row_count;
   end if;
   insert into public.audit_log(actor, action, table_name, row_id, detail) values (v_actor, 'event_updated', 'events', p_id, p_patch);
-  return jsonb_build_object('ok', true, 'payslips_updated', v_n, 'pay_date', coalesce(v_pay, case when v_days is not null then coalesce(v_end, v_start) + v_days end));
+  return jsonb_build_object('ok', true, 'payslips_updated', v_n, 'pay_date', case when public.admin_has_perm(p_token, 'event_pay') then coalesce(v_pay, case when v_days is not null then coalesce(v_end, v_start) + v_days end) end);
 end $function$
 ;
 
@@ -2924,6 +2924,8 @@ declare v_actor text := public.admin_actor(p_token, 'import'); e public.events; 
   v_acct_name text; v_acct text; v_cnt int; v_bank text; v_branch text; k text;
 begin
   if v_actor is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
+  -- 匯入會建立人員個資、發薪日、班次時薪與薪資單，所以另外要人員與活動薪資權限
+  if not (public.admin_has_perm(p_token, 'people') and public.admin_has_perm(p_token, 'event_pay')) then return jsonb_build_object('ok', false, 'error', 'need_perm'); end if;
   if jsonb_typeof(p_payload) is distinct from 'object' or coalesce((p_payload->>'v')::int, 0) <> 1 then return jsonb_build_object('ok', false, 'error', 'bad_payload'); end if;
   if jsonb_typeof(coalesce(p_payload->'people','[]')) <> 'array' or jsonb_typeof(coalesce(p_payload->'shifts','[]')) <> 'array' or jsonb_typeof(coalesce(p_payload->'event','{}')) <> 'object' then return jsonb_build_object('ok', false, 'error', 'bad_payload'); end if;
   if jsonb_array_length(coalesce(p_payload->'people','[]')) > 500 or jsonb_array_length(coalesce(p_payload->'shifts','[]')) > 200 then return jsonb_build_object('ok', false, 'error', 'too_many'); end if;
@@ -3922,7 +3924,8 @@ begin
     v_subject := left(v_subject, 110);
     v_text := r.name || ' 你好：' || E'\n\n' || v_text || E'\n\n' || '沃克思 WORKS';
     v_ts := floor(extract(epoch from now()))::bigint;
-    v_nonce := r.id::text || ':' || (r.attempts + 1);
+    -- 同一則通知每次重試用同一個 nonce：上次其實寄出但回應遺失時，Apps Script 回 dup 不會重寄（Apps Script 寄出成功才記 nonce）
+    v_nonce := r.id::text || ':1';
     v_req := net.http_post(url := v_url, body := jsonb_build_object('type', 'notify', 'to', r.email, 'subject', v_subject, 'text', v_text, 'nonce', v_nonce, 'ts', v_ts,
         'sig', encode(extensions.hmac('notify|' || encode(extensions.digest(r.email, 'sha256'), 'hex') || '|' || encode(extensions.digest(v_subject, 'sha256'), 'hex')
           || '|' || encode(extensions.digest(v_text, 'sha256'), 'hex') || '|' || v_nonce || '|' || v_ts, v_key, 'sha256'), 'hex')),
@@ -4236,7 +4239,7 @@ declare r jsonb := public.admin_overview_core(p_token); pp text[] := public.admi
 begin
   if not coalesce((r->>'ok')::boolean, false) then return r; end if;
   if not ('event_pay' = any(pp) or 'payouts' = any(pp) or 'admin' = any(pp)) then
-    r := jsonb_set(r, '{events}', coalesce((select jsonb_agg(ev - 'net_sum' - 'cash_pending' - 'draft' - 'published' - 'void' - 'total') from jsonb_array_elements(r->'events') ev), '[]'::jsonb));
+    r := jsonb_set(r, '{events}', coalesce((select jsonb_agg(ev - 'net_sum' - 'cash_pending' - 'draft' - 'published' - 'void' - 'total' - 'pay_date' - 'pay_within_days') from jsonb_array_elements(r->'events') ev), '[]'::jsonb));
   end if;
   -- 公司統編、聯絡窗口只給有設定權限的
   if not ('settings' = any(pp) or 'admin' = any(pp)) and jsonb_typeof(r->'employer') = 'object' then
@@ -4380,11 +4383,12 @@ $function$
 create or replace function public.admin_event_scope_ok(p_token text, p_event uuid) returns boolean
  language sql stable security definer set search_path to ''
 as $function$
-  -- 有活動權限可看任何活動；只有今日現場權限的，只能看今天（含前一天開始的跨夜班）進行中的活動
+  -- 有活動權限可看任何活動；只有今日現場權限的，只能看今天進行中的活動，或昨天開始、還沒結束的跨夜班
   select public.admin_has_perm(p_token, 'events') or exists (
-    select 1 from public.events e, (select (now() at time zone 'Asia/Taipei')::date d) t
-    where e.id = p_event and t.d between e.start_date and coalesce(e.end_date, e.start_date) + 1)
-$function$
+    select 1 from public.events e, (select (now() at time zone 'Asia/Taipei')::date d, now() at time zone 'Asia/Taipei' n) t
+    where e.id = p_event and (t.d between e.start_date and coalesce(e.end_date, e.start_date)
+      or exists (select 1 from public.shifts s where s.event_id = e.id and s.work_date = t.d - 1 and s.end_time <= s.start_time and s.work_date + s.end_time + interval '1 day' > t.n)))
+$function$;
 ;
 
 create or replace function public.rbac_redact(j jsonb, p_pay boolean, p_people boolean, p_settings boolean) returns jsonb
@@ -4402,7 +4406,7 @@ begin
     if not p_pay and k in ('rate', 'default_hourly_rate', 'insured_salary', 'hourly_rate', 'pay_type', 'allowances', 'deductions', 'gross', 'net', 'net_sum',
         'slip', 'pay_date', 'pay_within_days', 'deduct_insurance', 'pay_method', 'cash_paid_at', 'cash_paid_by', 'cash_pending', 'amount', 'contract_text') then continue; end if;
     if not p_people and k in ('phone', 'email', 'answers', 'docs', 'has_bank', 'birth_date', 'birth_raw', 'address', 'bank_account', 'bank_account_name', 'bank_branch',
-        'bank_code', 'pay_account', 'pay_account_name', 'pay_bank_branch', 'pay_bank_code', 'account', 'account_name', 'doc_meta', 'documents', 'photo', 'has_photo', 'experience') then continue; end if;
+        'bank_code', 'pay_account', 'pay_account_name', 'pay_bank_branch', 'pay_bank_code', 'account', 'account_name', 'doc_meta', 'documents', 'photo', 'has_photo', 'experience', 'has_email', 'missing') then continue; end if;
     if not p_people and k = 'national_id' and jsonb_typeof(v) = 'string' then
       out := out || jsonb_build_object(k, left(v #>> '{}', 2) || '******' || right(v #>> '{}', 2)); continue;
     end if;
@@ -4515,3 +4519,18 @@ revoke all on function public.mail_kind_on(text) from public, anon, authenticate
 revoke all on function public.mail_mirror(text) from public, anon, authenticated;
 revoke all on function public.admin_mail_notify(text, jsonb) from public;
 grant execute on function public.admin_mail_notify(text, jsonb) to anon, authenticated, service_role;
+
+-- 權限審查第二輪（2026-11-30）：人員權限看個人資料時薪資金額另要 event_pay
+create or replace function public.admin_person(p_token text, p_id uuid) returns jsonb
+ language sql stable security definer set search_path to ''
+as $function$
+  -- 人員權限看得到個資；薪資金額另外要 event_pay
+  select public.rbac_redact(public.admin_person_core(p_token, p_id), public.admin_has_perm(p_token, 'event_pay'), true, true)
+$function$;
+revoke all on function public.admin_person_core(text, uuid) from public, anon, authenticated;
+revoke all on function public.admin_person(text, uuid) from public;
+grant execute on function public.admin_person(text, uuid) to anon, authenticated, service_role;
+-- 排程用函式只給資料庫排程與 service_role（資料庫已撤銷，這裡補記）
+revoke all on function public.notify_tick() from public, anon, authenticated;
+revoke all on function public.notify_enqueue_reminders() from public, anon, authenticated;
+revoke all on function public.notify_enqueue_checkout() from public, anon, authenticated;

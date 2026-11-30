@@ -1644,7 +1644,7 @@ async function viewImport() {
       </tbody></table>` : '<p class="empty">沒有符合條件的人。</p>'}</div>` : ''}
     <div class="bulk"><span class="grow">${ev.existing ? '加到「' + esc(ev.name) + '」' : '建立新活動'}：${ok} 人${okShifts ? '、' + okShifts + ' 個班別' : ''}${cnt('error') ? '，' + cnt('error') + ' 列有錯會略過' : ''}。有金額的人建薪資單草稿，發布前請在「核對」確認。</span>
       <button class="btn" id="icommit" ${(ok || okShifts || (!ev.existing && !people.length)) && (!sim.length || I.simOk) ? '' : 'disabled'}>確認匯入</button></div>` : ''}`);
-  const ERR = { bad_payload: '匯入碼格式不對或版本太舊，請在匯入台重新產生。', bad_name: '活動名稱太短。', bad_date: '活動日期不對。', pay_before_end: '發薪日早於活動結束日。',
+  const ERR = { need_perm: 'AI 匯入會建立人員個資與薪資單，需要「人員」和「活動的核對、發布、發薪」權限，請找管理員調整角色。', bad_payload: '匯入碼格式不對或版本太舊，請在匯入台重新產生。', bad_name: '活動名稱太短。', bad_date: '活動日期不對。', pay_before_end: '發薪日早於活動結束日。',
     duplicate_source: '這份試算表已經匯入過了。要補人請選「加到既有活動」。', not_found: '找不到這場活動。', too_many: '名單超過 500 人，請分批匯入。', all_rows_invalid: '每一列都有錯，沒有可匯入的資料。', similar_event: '已經有同名、日期重疊的活動。確定要另建請重新檢查並勾選確認。' };
   // 匯入碼或目標一改，舊預覽立刻作廢；確認匯入只送「預覽當時」的資料與目標
   $('icode').oninput = () => { I.code = $('icode').value; I.seq++; I.simOk = false; if (I.preview) { I.preview = null; viewImport().then(() => { const x = $('icode'); x.focus(); x.setSelectionRange(x.value.length, x.value.length); }); } };

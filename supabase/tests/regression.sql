@@ -950,5 +950,31 @@ begin
     update public.app_settings set value = v_kinds0 where key = 'mail_notify_kinds';
   end;
 
-  if fails = '' then raise exception 'PASS 全部 47 組測試通過'; else raise exception 'FAIL%', fails; end if;
+  -- 48：權限第二輪：今日權限不能看昨天已結束的活動（跨夜班除外）；人員權限看不到薪資金額；匯入要人員＋活動薪資權限；概覽與更新回應不帶發薪日；排程函式不給 anon
+  declare ey48 uuid; eo48 uuid; p48 uuid; rid48 uuid; stok48 text := encode(extensions.gen_random_bytes(16), 'hex'); d48 date := (now() at time zone 'Asia/Taipei')::date; r48 jsonb;
+  begin
+    insert into public.admin_roles(name, perms) values ('回歸48', array['today']) returning id into rid48;
+    insert into public.admins(username, password_hash, role_id) values ('regression-r48', 'x', rid48);
+    insert into public.admin_sessions(token_hash, admin_id, expires_at) select encode(extensions.digest(stok48, 'sha256'), 'hex'), id, now() + interval '1 hour' from public.admins where username = 'regression-r48';
+    insert into public.events(employer_id, name, start_date, end_date) values (emp, '回歸48昨', d48 - 1, d48 - 1) returning id into ey48;
+    insert into public.events(employer_id, name, start_date, end_date) values (emp, '回歸48夜', d48 - 1, d48 - 1) returning id into eo48;
+    insert into public.shifts(event_id, work_date, start_time, end_time, headcount) values (eo48, d48 - 1, '23:59', '23:58', 1);
+    if public.admin_attendance(stok48, ey48)->>'error' is distinct from 'not_today' then fails := fails || ' [48a yesterday]'; end if;
+    if (public.admin_attendance(stok48, eo48)->>'ok')::boolean is not true then fails := fails || ' [48b overnight]'; end if;
+    update public.admin_roles set perms = array['people'] where id = rid48;
+    insert into public.people(national_id, name, birth_date, profile_source) values ('Z999990481', '測試四八', '2000-01-01', 'test') returning id into p48;
+    insert into public.payslips(person_id, event_id, status, gross, net) values (p48, ey48, 'draft', 1000, 900);
+    r48 := public.admin_person(stok48, p48);
+    if r48::text like '%"net"%' or r48::text like '%"gross"%' or r48::text not like '%Z999990481%' then fails := fails || ' [48c person pay]'; end if;
+    update public.admin_roles set perms = array['import', 'people'] where id = rid48;
+    if public.admin_ai_import(stok48, '{}'::jsonb, null, false)->>'error' is distinct from 'need_perm' then fails := fails || ' [48d import]'; end if;
+    update public.admin_roles set perms = array['events'] where id = rid48;
+    if exists (select 1 from jsonb_array_elements(public.admin_overview(stok48)->'events') x where x ? 'pay_date') then fails := fails || ' [48e overview pay_date]'; end if;
+    if (public.admin_update_event(stok48, ey48, '{"name":"回歸48改"}')->>'pay_date') is not null then fails := fails || ' [48f update pay_date]'; end if;
+    if public.rbac_redact('{"a":[{"has_email":true,"missing":["x"],"name":"n"}]}', true, false, true)::text <> '{"a": [{"name": "n"}]}' then fails := fails || ' [48g redact]'; end if;
+    if has_function_privilege('anon', 'public.admin_person_core(text,uuid)', 'execute') or not has_function_privilege('anon', 'public.admin_person(text,uuid)', 'execute')
+       or has_function_privilege('anon', 'public.notify_tick()', 'execute') or has_function_privilege('anon', 'public.notify_enqueue_reminders()', 'execute') then fails := fails || ' [48h grants]'; end if;
+  end;
+
+  if fails = '' then raise exception 'PASS 全部 48 組測試通過'; else raise exception 'FAIL%', fails; end if;
 end $$;
