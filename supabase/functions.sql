@@ -1456,6 +1456,7 @@ begin
       at.clock_in + interval '10 hours')
   on conflict do nothing;
   get diagnostics n = row_count;
+  perform public.mail_mirror('checkout');
   return n;
 end $function$
 ;
@@ -1480,6 +1481,7 @@ begin
   group by a.person_id, e.id, e.name, e.location
   on conflict do nothing;
   get diagnostics n = row_count;
+  perform public.mail_mirror('reminder');
   return n;
 end $function$
 ;
@@ -2762,7 +2764,7 @@ begin
     update public.contract_history set superseded_at = now() where application_id = new.id and superseded_at is null;
     insert into public.notifications(person_id, event_id, kind, send_after) values (new.person_id, new.event_id, 'accepted', now() + interval '2 minutes') on conflict do nothing;
     insert into public.notifications(person_id, event_id, kind, send_after, channel)
-    select new.person_id, new.event_id, 'accepted', now() + interval '2 minutes', 'mail' from public.people p where p.id = new.person_id and coalesce(btrim(p.email), '') <> ''
+    select new.person_id, new.event_id, 'accepted', now() + interval '2 minutes', 'mail' from public.people p where p.id = new.person_id and coalesce(btrim(p.email), '') <> '' and public.mail_kind_on('accepted')
     on conflict do nothing;
   end if;
   return new;
@@ -2818,7 +2820,7 @@ begin
     insert into public.notifications(person_id, event_id, kind, send_after, channel)
     select a.person_id, a.event_id, 'accepted', now() + interval '2 minutes', c.ch
     from public.applications a join public.people p on p.id = a.person_id cross join (values ('line'), ('mail')) c(ch)
-    where a.id = new.application_id and ((c.ch = 'line' and p.line_user_id is not null) or (c.ch = 'mail' and coalesce(btrim(p.email), '') <> ''))
+    where a.id = new.application_id and ((c.ch = 'line' and p.line_user_id is not null) or (c.ch = 'mail' and coalesce(btrim(p.email), '') <> '' and public.mail_kind_on('accepted')))
     on conflict do nothing;
   end if;
   return new;
@@ -2835,6 +2837,12 @@ begin
   if new.status = 'published' and old.status is distinct from 'published' and exists (select 1 from public.people where id = new.person_id and line_user_id is not null) then
     insert into public.notifications(person_id, event_id, kind, ref_id, dedupe_key, send_after)
     values (new.person_id, new.event_id, 'payslip', new.id, 'payslip:' || new.id, now() + interval '2 minutes')
+    on conflict do nothing;
+  end if;
+  if new.status = 'published' and old.status is distinct from 'published' and public.mail_kind_on('payslip')
+     and exists (select 1 from public.people where id = new.person_id and coalesce(btrim(email), '') <> '') then
+    insert into public.notifications(person_id, event_id, kind, ref_id, dedupe_key, send_after, channel)
+    values (new.person_id, new.event_id, 'payslip', new.id, 'mail:payslip:' || new.id, now() + interval '2 minutes', 'mail')
     on conflict do nothing;
   end if;
   return new;
@@ -3140,7 +3148,7 @@ CREATE OR REPLACE FUNCTION public.admin_remind_incomplete(p_token text, p_event 
  SECURITY DEFINER
  SET search_path TO ''
 AS $function$
-declare v_actor text := public.admin_actor(p_token, 'event_pay'); e public.events; v_q int; v_total int; v_noline int;
+declare v_actor text := public.admin_actor(p_token, 'event_pay'); e public.events; v_q int; v_total int; v_noline int; v_mail int := 0;
 begin
   if v_actor is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
   select * into e from public.events where id = p_event;
@@ -3159,9 +3167,17 @@ begin
   )
   select (select count(*) from ins), (select count(*) from t where miss is not null), (select count(*) from t where miss is not null and line_user_id is null)
   into v_q, v_total, v_noline;
+  if public.mail_kind_on('docs') then
+    insert into public.notifications(person_id, event_id, kind, dedupe_key, channel)
+    select distinct s.person_id, p_event, 'docs', 'mail:docs:' || s.person_id || ':' || p_event || ':' || ((now() at time zone 'Asia/Taipei')::date), 'mail'
+    from public.payslips s join public.people p on p.id = s.person_id
+    where s.event_id = p_event and s.status <> 'void' and coalesce(btrim(p.email), '') <> '' and public.person_incomplete_text(s.person_id) is not null
+    on conflict do nothing;
+    get diagnostics v_mail = row_count;
+  end if;
   insert into public.audit_log(actor, action, table_name, row_id, detail)
   values (v_actor, 'remind_incomplete', 'events', p_event, jsonb_build_object('queued', v_q, 'incomplete', v_total, 'no_line', v_noline));
-  return jsonb_build_object('ok', true, 'queued', v_q, 'incomplete', v_total, 'no_line', v_noline);
+  return jsonb_build_object('ok', true, 'queued', v_q, 'incomplete', v_total, 'no_line', v_noline, 'mailed', v_mail);
 end $function$
 ;
 revoke all on function public.admin_remind_incomplete(text, uuid) from public;
@@ -3830,12 +3846,13 @@ CREATE OR REPLACE FUNCTION public.mail_flush()
  SECURITY DEFINER
  SET search_path TO ''
 AS $function$
--- 錄取通知 Email：經 w63068925 的 Apps Script 寄出。Gmail 一天約 100 封；錄取信最多用到 75 封（含建檔驗證信），其餘留給建檔驗證信，超過的隔天再寄
+-- 通知 Email（錄取、前一天提醒、未簽退、薪資單、補資料提醒）：經 w63068925 的 Apps Script 寄出。Gmail 一天約 100 封；通知信最多用到 75 封（含建檔驗證信），其餘留給建檔驗證信，超過的稍後再寄
+-- 額度不夠時先寄未簽退、前一天提醒，再寄錄取、薪資單、補資料提醒；提醒類超過 24 小時就不寄
 -- 只送 HMAC 簽章，不送密鑰（pg_net 佇列表 PUBLIC 可讀）。簽章：notify|sha256(to)|sha256(subject)|sha256(text)|nonce|ts，各欄位定長或不含分隔符，不能重新切割
 -- 送出後先標「sending」，下一輪看 Apps Script 的回應（ok／dup 才算寄出；quota 三小時後重試；其他錯誤重試，滿 3 次轉失敗）
 declare v_url text := nullif(btrim(coalesce(public.setting('mail_webapp_url'), '')), ''); v_key text := nullif(btrim(coalesce(public.setting('mail_key'), '')), '');
   v_site text := coalesce(public.setting('site_url'), ''); v_room int; r record; v_lines text; v_text text; v_subject text; v_ts bigint; v_sent int := 0;
-  v_req bigint; v_nonce text; v_res text;
+  v_req bigint; v_nonce text; v_res text; s public.payslips;
 begin
   if not pg_try_advisory_xact_lock(hashtext('mail_quota')) then return 0; end if;
   for r in select n.id, n.attempts, n.claimed_at, h.status_code, btrim(coalesce(h.content, '')) as content, h.timed_out, h.error_msg, (h.id is not null) as answered
@@ -3851,28 +3868,59 @@ begin
         error = v_res, claimed_at = null where id = r.id;
     end if;
   end loop;
-  update public.notifications set status = 'skipped', error = 'expired' where channel = 'mail' and status = 'pending' and created_at < now() - interval '7 days';
+  update public.notifications set status = 'skipped', error = 'expired' where channel = 'mail' and status = 'pending'
+    and (created_at < now() - interval '7 days' or (kind in ('reminder', 'checkout') and created_at < now() - interval '24 hours'));
+  update public.notifications set status = 'skipped', error = 'disabled' where channel = 'mail' and status = 'pending' and not public.mail_kind_on(kind);
   if v_url is null or v_key is null then return 0; end if;
   v_room := 75 - (select count(*) from public.notifications where channel = 'mail' and (status = 'sending' or (status = 'sent' and sent_at > now() - interval '24 hours')))::int
                - (select count(*) from public.signup_verifications where created_at > now() - interval '24 hours')::int;
   if v_room <= 0 then return 0; end if;
-  for r in select n.id, n.kind, n.person_id, n.event_id, n.attempts, regexp_replace(coalesce(p.name, ''), '[[:cntrl:]]', ' ', 'g') as name,
+  for r in select n.id, n.kind, n.person_id, n.event_id, n.ref_id, n.body, n.attempts, regexp_replace(coalesce(p.name, ''), '[[:cntrl:]]', ' ', 'g') as name,
              lower(btrim(p.email)) as email, regexp_replace(coalesce(e.name, '活動'), '[[:cntrl:]]', ' ', 'g') as event_name
            from public.notifications n join public.people p on p.id = n.person_id left join public.events e on e.id = n.event_id
-           where n.channel = 'mail' and n.status = 'pending' and n.send_after <= now() order by n.created_at limit least(v_room, 20) for update of n skip locked loop
+           where n.channel = 'mail' and n.status = 'pending' and n.send_after <= now()
+           order by case n.kind when 'checkout' then 0 when 'reminder' then 1 when 'accepted' then 2 when 'payslip' then 3 else 4 end, n.created_at
+           limit least(v_room, 20) for update of n skip locked loop
     if r.email is null or length(r.email) > 120 or r.email !~ '^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$' then
       update public.notifications set status = 'skipped', error = 'no_email' where id = r.id; continue;
     end if;
-    if r.kind <> 'accepted' then update public.notifications set status = 'skipped', error = 'unsupported' where id = r.id; continue; end if;
-    select string_agg(to_char(sh.work_date, 'MM/DD') || '（' || (array['日','一','二','三','四','五','六'])[extract(dow from sh.work_date)::int + 1] || '）'
-        || to_char(sh.start_time, 'HH24:MI') || '–' || to_char(sh.end_time, 'HH24:MI') || coalesce('　' || regexp_replace(sh.role, '[[:cntrl:]]', ' ', 'g'), ''), E'\n' order by sh.work_date, sh.start_time)
-    into v_lines
-    from public.application_shifts x join public.applications a on a.id = x.application_id join public.shifts sh on sh.id = x.shift_id
-    where a.person_id = r.person_id and a.event_id = r.event_id and a.status = 'active' and x.status = 'accepted';
-    if v_lines is null then update public.notifications set status = 'skipped', error = 'no_longer_accepted' where id = r.id; continue; end if;
-    v_subject := left('【沃克思】錄取通知：' || r.event_name, 110);
-    v_text := r.name || ' 你好：' || E'\n\n' || '你已錄取「' || r.event_name || '」，上班時間：' || E'\n' || v_lines || E'\n\n'
-      || case when exists (select 1 from public.applications ca where ca.person_id = r.person_id and ca.event_id = r.event_id and ca.contract_accepted_at is not null) then '勞動契約已確認，可登入查看：' else '請登入確認勞動契約，確認後才算完成排班：' end || E'\n' || v_site || E'\n\n' || '沃克思 WORKS';
+    if r.kind = 'accepted' then
+      select string_agg(to_char(sh.work_date, 'MM/DD') || '（' || (array['日','一','二','三','四','五','六'])[extract(dow from sh.work_date)::int + 1] || '）'
+          || to_char(sh.start_time, 'HH24:MI') || '–' || to_char(sh.end_time, 'HH24:MI') || coalesce('　' || regexp_replace(sh.role, '[[:cntrl:]]', ' ', 'g'), ''), E'\n' order by sh.work_date, sh.start_time)
+      into v_lines
+      from public.application_shifts x join public.applications a on a.id = x.application_id join public.shifts sh on sh.id = x.shift_id
+      where a.person_id = r.person_id and a.event_id = r.event_id and a.status = 'active' and x.status = 'accepted';
+      if v_lines is null then update public.notifications set status = 'skipped', error = 'no_longer_accepted' where id = r.id; continue; end if;
+      v_subject := '【沃克思】錄取通知：' || r.event_name;
+      v_text := '你已錄取「' || r.event_name || '」，上班時間：' || E'\n' || v_lines || E'\n\n'
+        || case when exists (select 1 from public.applications ca where ca.person_id = r.person_id and ca.event_id = r.event_id and ca.contract_accepted_at is not null) then '勞動契約已確認，可登入查看：' else '請登入確認勞動契約，確認後才算完成排班：' end || E'\n' || v_site;
+    elsif r.kind = 'reminder' then
+      if r.body is null then update public.notifications set status = 'skipped', error = 'unsupported' where id = r.id; continue; end if;
+      v_subject := '【沃克思】明天上班提醒：' || r.event_name;
+      v_text := regexp_replace(r.body, '^【沃克思】', '') || E'\n\n' || v_site;
+    elsif r.kind = 'checkout' then
+      if exists (select 1 from public.attendance where id = r.ref_id and clock_out is not null) or r.body is null then
+        update public.notifications set status = 'skipped', error = 'already_out' where id = r.id; continue;
+      end if;
+      v_subject := '【沃克思】還沒簽退：' || r.event_name;
+      v_text := regexp_replace(r.body, '^【沃克思】', '');
+    elsif r.kind = 'payslip' then
+      select * into s from public.payslips where id = r.ref_id;
+      if s.id is null or s.status <> 'published' then update public.notifications set status = 'skipped', error = 'not_published' where id = r.id; continue; end if;
+      v_subject := '【沃克思】薪資單已發布：' || r.event_name;
+      v_text := '「' || r.event_name || '」的薪資單已發布。' || E'\n' || '發薪日 ' || coalesce(to_char(s.pay_date, 'YYYY/MM/DD'), '另行通知') || E'\n'
+        || coalesce('目前還缺：' || public.person_incomplete_text(r.person_id) || '，補齊後才看得到薪資單。' || E'\n', '')
+        || '登入查看明細：' || v_site;
+    elsif r.kind = 'docs' then
+      v_lines := public.person_incomplete_text(r.person_id);
+      if v_lines is null then update public.notifications set status = 'skipped', error = 'already_complete' where id = r.id; continue; end if;
+      v_subject := '【沃克思】請補資料：' || r.event_name;
+      v_text := '要在系統看到「' || r.event_name || '」的薪資單，還需要你補上：' || v_lines || E'\n' || '請登入補齊：' || v_site;
+    else
+      update public.notifications set status = 'skipped', error = 'unsupported' where id = r.id; continue;
+    end if;
+    v_subject := left(v_subject, 110);
+    v_text := r.name || ' 你好：' || E'\n\n' || v_text || E'\n\n' || '沃克思 WORKS';
     v_ts := floor(extract(epoch from now()))::bigint;
     v_nonce := r.id::text || ':' || (r.attempts + 1);
     v_req := net.http_post(url := v_url, body := jsonb_build_object('type', 'notify', 'to', r.email, 'subject', v_subject, 'text', v_text, 'nonce', v_nonce, 'ts', v_ts,
@@ -4408,3 +4456,62 @@ revoke all on function public.admin_calendar(text, date, date) from public;
 grant execute on function public.admin_attendance(text, uuid) to anon, authenticated, service_role;
 grant execute on function public.admin_recruit(text, uuid) to anon, authenticated, service_role;
 grant execute on function public.admin_calendar(text, date, date) to anon, authenticated, service_role;
+
+-- Email 通知開關（2026-11-30）：app_settings mail_notify、mail_notify_kinds（預設 accepted）
+create or replace function public.mail_kind_on(p_kind text) returns boolean
+ language sql stable set search_path to ''
+as $function$
+  select coalesce(public.setting('mail_notify'), 'true') = 'true' and p_kind = any(string_to_array(coalesce(public.setting('mail_notify_kinds'), 'accepted'), ','))
+$function$;
+
+create or replace function public.mail_mirror(p_kind text) returns integer
+ language plpgsql security definer set search_path to ''
+as $function$
+declare n int;
+begin
+  if not public.mail_kind_on(p_kind) then return 0; end if;
+  insert into public.notifications(person_id, event_id, kind, ref_id, body, dedupe_key, channel, send_after)
+  select l.person_id, l.event_id, l.kind, l.ref_id, l.body, 'mail:' || l.dedupe_key, 'mail', now()
+  from public.notifications l join public.people p on p.id = l.person_id
+  where l.channel = 'line' and l.kind = p_kind and l.dedupe_key is not null and l.created_at > now() - interval '2 hours'
+    and coalesce(btrim(p.email), '') <> ''
+  on conflict do nothing;
+  get diagnostics n = row_count;
+  return n;
+end $function$;
+
+create or replace function public.admin_mail_notify(p_token text, p_patch jsonb default null) returns jsonb
+ language plpgsql security definer set search_path to ''
+as $function$
+-- 讀取或修改 Email 通知設定；回傳寄信服務狀態與最近的 Email 通知紀錄
+declare v_actor text := public.admin_actor(p_token, 'settings'); v_kinds text[];
+begin
+  if v_actor is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
+  if p_patch is not null then
+    begin
+      select coalesce(array_agg(distinct x order by x), '{}') into v_kinds from jsonb_array_elements_text(coalesce(p_patch->'kinds', '[]'::jsonb)) x;
+    exception when others then return jsonb_build_object('ok', false, 'error', 'bad_kinds'); end;
+    if not v_kinds <@ array['accepted', 'reminder', 'checkout', 'payslip', 'docs'] then return jsonb_build_object('ok', false, 'error', 'bad_kinds'); end if;
+    if jsonb_typeof(p_patch->'enabled') is distinct from 'boolean' then return jsonb_build_object('ok', false, 'error', 'bad_value'); end if;
+    update public.app_settings set value = case when (p_patch->>'enabled')::boolean then 'true' else 'false' end where key = 'mail_notify';
+    update public.app_settings set value = array_to_string(v_kinds, ',') where key = 'mail_notify_kinds';
+    -- 關掉的類別：還沒寄出的 Email 不再寄
+    update public.notifications set status = 'skipped', error = 'disabled'
+      where channel = 'mail' and status = 'pending' and (not (p_patch->>'enabled')::boolean or not (kind = any(v_kinds)));
+    insert into public.audit_log(actor, action, table_name, detail) values (v_actor, 'mail_notify_settings', 'app_settings', p_patch);
+  end if;
+  return jsonb_build_object('ok', true,
+    'enabled', coalesce(public.setting('mail_notify'), 'true') = 'true',
+    'kinds', to_jsonb(string_to_array(coalesce(public.setting('mail_notify_kinds'), 'accepted'), ',')),
+    'ready', nullif(btrim(coalesce(public.setting('mail_webapp_url'), '')), '') is not null and nullif(btrim(coalesce(public.setting('mail_key'), '')), '') is not null,
+    'sent_24h', (select count(*) from public.notifications where channel = 'mail' and status = 'sent' and sent_at > now() - interval '24 hours'),
+    'pending', (select count(*) from public.notifications where channel = 'mail' and status in ('pending', 'sending')),
+    'with_email', (select count(*) from public.people where coalesce(btrim(email), '') <> ''),
+    'people', (select count(*) from public.people),
+    'recent', coalesce((select jsonb_agg(jsonb_build_object('at', n.created_at, 'kind', n.kind, 'status', n.status, 'error', n.error, 'name', p.name, 'event', e.name) order by n.created_at desc)
+      from (select * from public.notifications where channel = 'mail' order by created_at desc limit 40) n join public.people p on p.id = n.person_id left join public.events e on e.id = n.event_id), '[]'::jsonb));
+end $function$;
+revoke all on function public.mail_kind_on(text) from public, anon, authenticated;
+revoke all on function public.mail_mirror(text) from public, anon, authenticated;
+revoke all on function public.admin_mail_notify(text, jsonb) from public;
+grant execute on function public.admin_mail_notify(text, jsonb) to anon, authenticated, service_role;

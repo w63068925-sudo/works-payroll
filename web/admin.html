@@ -560,7 +560,9 @@ const recruitApps = {
     const plans = (rc.plans || []).filter(p => !p.disabled_at), plan = !pool && !shift ? plans.find(p => p.id === S.filter.rplan) : null;
     const planName = id => { const p = (rc.plans || []).find(q => q.id === id); return p ? p.name : ''; };
     // 名單制：選了班次就列出所有報名的人，勾選後排入／移出；其他方式只列報了這個班次的人
-    const rows = rc.applicants.filter(a => plan ? a.plan_id === plan.id : !shift || pool || a.shifts[shift.id]);
+    // 最新報名的排在最上面
+    const rows = rc.applicants.filter(a => plan ? a.plan_id === plan.id : !shift || pool || a.shifts[shift.id])
+      .sort((x, y) => String(y.created_at || '').localeCompare(String(x.created_at || '')));
     const sel = [...S.sel];
     if (!rc.shifts.length) return '<div class="card empty">還沒有班次。先到「班次」分頁開班' + (pool ? '，再從報名名單排人。' : '，工讀生才能報名。') + '</div>';
     const sameDay = (a, x) => rc.shifts.filter(y => y.id !== x.id && y.work_date === x.work_date && a.shifts[y.id] === 'accepted').map(y => y.start + (y.role ? ' ' + y.role : '')).join('、');
@@ -852,7 +854,7 @@ const stepPublish = {
     b('remind', async () => {
       const el = $('remind'); el.disabled = true; el.textContent = '傳送中…';
       const r = await rpc('admin_remind_incomplete', { p_event: e.id });
-      flash(r.ok ? 'ok' : 'err', r.ok ? `已排入 LINE 提醒 ${r.queued} 人（今天已提醒過的不會重複）。${r.no_line ? r.no_line + ' 人沒有綁 LINE，需要另外聯絡。' : ''}` : '提醒失敗，請再試一次。');
+      flash(r.ok ? 'ok' : 'err', r.ok ? `已排入 LINE 提醒 ${r.queued} 人${r.mailed ? '、Email ' + r.mailed + ' 人' : ''}（今天已提醒過的不會重複）。${r.no_line ? r.no_line + ' 人沒有綁 LINE' + (r.mailed ? '（有 Email 的已另外寄信）' : '') + '，需要另外聯絡。' : ''}` : '提醒失敗，請再試一次。');
       viewEvent(e.id, 'publish');
     });
     b('unpub', () => { S.confirm = 'draft'; viewEvent(e.id, 'publish'); });
@@ -1927,7 +1929,7 @@ function viewPayouts() {
 async function viewSettings(tab) {
   tab = tab || S.filter.settings || 'company';
   S.filter.settings = tab;
-  const TABS = [['company', '公司資料'], ['recruit', '報名方式'], ['line', 'LINE 通知'], ['holidays', '國定假日'], ['wages', '最低工資'], ['admins', '人員權限']]
+  const TABS = [['company', '公司資料'], ['recruit', '報名方式'], ['line', 'LINE 通知'], ['mail', 'Email 通知'], ['holidays', '國定假日'], ['wages', '最低工資'], ['admins', '人員權限']]
     .filter(([k]) => k === 'admins' ? can('admin') : can('settings'));
   if (!TABS.some(([k]) => k === tab)) { tab = TABS.length ? TABS[0][0] : 'company'; S.filter.settings = tab; }
   let body = '';
@@ -1961,8 +1963,8 @@ async function viewSettings(tab) {
           <li>每場活動可以在「出勤」步驟另外設定；空白就用這裡的預設。設定只套用之後的簽到，已經簽到的紀錄不會變。</li></ul></div>
       <div class="card pad" style="margin-top:10px"><b>錄取通知</b>
         <ul class="sub" style="margin:6px 0 0;padding-left:18px;line-height:1.8">
-          <li>錄取（或名單制排入）後約 2 分鐘通知：有綁 LINE 的發 LINE；有 Email 的另外寄 Email，內容是活動名稱和上班時間。</li>
-          <li>Email 由 w63068925 的 Gmail 寄出，一天最多寄 75 封（含新人建檔驗證信；Gmail 每天約 100 封，剩下的留給建檔驗證信），超過的隔天再寄。寄送結果會在「LINE 通知」分頁的紀錄裡標示 Email。</li>
+          <li>錄取（或名單制排入）後約 2 分鐘通知：有綁 LINE 的發 LINE；有 Email 的另外寄 Email（要不要寄 Email 在「Email 通知」分頁設定），內容是活動名稱和上班時間。</li>
+          <li>Email 由 w63068925 的 Gmail 寄出，一天最多寄 75 封（含新人建檔驗證信；Gmail 每天約 100 封，剩下的留給建檔驗證信），超過的隔天再寄。寄送結果在「Email 通知」分頁。</li>
           <li>目前有 Email 的人 ${r.with_email} / ${r.people}；近 24 小時已寄 ${r.mail_today} 封，等待寄出 ${r.mail_pending} 封。${r.mail_ready ? '' : '<span style="color:var(--warn)">寄信設定還沒完成（設定 › 公司資料 › 新人建檔驗證信），Email 暫時不會寄出。</span>'}</li></ul></div>
       <div id="rsm" style="margin-top:12px"></div><button class="btn">儲存報名方式</button></form>`;
   } else if (tab === 'company') {
@@ -1992,6 +1994,31 @@ async function viewSettings(tab) {
       <form id="wf" class="card pad"><b>新增或修改</b><p class="sub" style="margin:4px 0 0">依勞動部公告填寫。算薪時會用工作日當天適用的金額檢查時薪。</p>
       <label for="wd">生效日</label><input id="wd" type="date" required><label for="wh">每小時最低工資</label><input id="wh" type="text" inputmode="decimal" required>
       <label for="wm">每月最低工資</label><input id="wm" type="text" inputmode="numeric" required><div id="dm" style="margin-top:12px"></div><button class="btn block">儲存</button></form></div>`;
+  } else if (tab === 'mail') {
+    const m = await rpc('admin_mail_notify', { p_patch: null });
+    const MK = [['accepted', '錄取', '錄取（或名單制排入）後約 2 分鐘，寄活動名稱與上班時間；契約需要重新確認時也會寄'], ['reminder', '前一天提醒', '每天 18:00 寄給隔天有班的人'],
+      ['checkout', '未簽退', '班次結束 30 分鐘後仍未簽退（沒有班次則上班 10 小時後）'], ['payslip', '薪資單', '薪資單發布後約 2 分鐘'], ['docs', '補資料提醒', '在活動「發布」步驟按「提醒補資料」時']];
+    const KN = Object.fromEntries(MK.map(([k, t]) => [k, t]));
+    const MST = { sending: ['寄送中', ''], sent: ['已寄出', 'ok'], pending: ['等待中', ''], skipped: ['未寄', 'warn'], failed: ['失敗', 'error'] };
+    const MWHY = { quota: 'Gmail 今日額度已滿，稍後重試', no_response: '寄信服務沒有回應', denied: '寄信驗證失敗', disabled: 'Email 通知已關閉', no_longer_accepted: '已取消錄取', not_published: '已取消發布', already_out: '已簽退', expired: '過期未寄', already_complete: '已補齊', no_email: '沒有 Email', unsupported: '不寄 Email' };
+    const kinds = new Set(m.kinds || []);
+    body = `${m.ready ? '' : '<div class="msg warn">寄信服務還沒設定好：請到「公司資料 › 新人建檔驗證信」填入 Apps Script 網址與密鑰（與 Apps Script 指令碼屬性 MAIL_KEY 相同），否則 Email 不會寄出。</div>'}
+      <div class="stats"><div class="card stat"><div class="k">有 Email 的人</div><div class="v">${m.with_email} / ${m.people}</div></div>
+        <div class="card stat"><div class="k">近 24 小時已寄</div><div class="v">${m.sent_24h}</div><div class="dim">上限 75 封（含建檔驗證信）</div></div>
+        <div class="card stat"><div class="k">等待寄出</div><div class="v" style="${!m.ready && m.pending ? 'color:var(--warn)' : ''}">${m.pending}</div></div></div>
+      <div class="split" style="grid-template-columns:minmax(0,1fr) minmax(300px,380px)"><div>
+        <div class="card tablebox"><table><thead><tr><th>時間</th><th>類型</th><th>對象</th><th>狀態</th></tr></thead>
+        <tbody>${(m.recent || []).map(n => `<tr><td>${esc(d(n.at))} ${esc(new Intl.DateTimeFormat('zh-TW', { timeZone: 'Asia/Taipei', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(n.at)))}</td><td>${esc(KN[n.kind] || n.kind)}</td>
+          <td>${esc(n.name)}${n.event ? '<div class="dim">' + esc(n.event) + '</div>' : ''}</td><td><span class="badge ${(MST[n.status] || ['', ''])[1]}">${esc((MST[n.status] || [n.status])[0])}</span>${n.error ? '<div class="dim">' + esc(MWHY[n.error] || n.error) + '</div>' : ''}</td></tr>`).join('') || '<tr><td colspan="4" class="empty">還沒有 Email 通知紀錄</td></tr>'}</tbody></table></div>
+      </div><div>
+        <form id="mnf" class="card pad"><b>Email 通知設定</b>
+          <label style="display:flex;gap:8px;align-items:center;color:var(--ink);margin-top:12px"><input type="checkbox" id="mnon" ${m.enabled ? 'checked' : ''}> 用 Email 寄通知</label>
+          <p class="sub" style="margin:4px 0 0">LINE 通知照常發送；這裡決定另外寄 Email 的通知。只寄給有填 Email 的人，不論有沒有綁 LINE。</p>
+          <label style="margin-top:14px">要寄 Email 的通知</label>
+          ${MK.map(([k, t, desc]) => `<label style="display:flex;gap:8px;align-items:flex-start;color:var(--ink);margin:8px 0 0"><input type="checkbox" data-mk="${k}" ${kinds.has(k) ? 'checked' : ''} style="margin-top:4px"> <span>${t}<div class="dim">${desc}</div></span></label>`).join('')}
+          <p class="sub" style="margin-top:12px">由 w63068925 的 Gmail 寄出，一天最多 75 封（含新人建檔驗證信）。額度不夠時先寄未簽退、前一天提醒，再寄錄取、薪資單、補資料提醒；提醒類超過 24 小時就不寄。關掉的類別，還沒寄出的 Email 不會再寄。</p>
+          <div id="mnm" style="margin-top:12px"></div><button class="btn block">儲存</button></form>
+      </div></div>`;
   } else if (tab === 'line') {
     const [ov, st] = await Promise.all([rpc('admin_line_overview'), lineCall('status').catch(() => ({ ok: false }))]);
     S.lineSt = undefined;
@@ -2015,7 +2042,7 @@ async function viewSettings(tab) {
         <div class="card tablebox"><table><thead><tr><th>時間</th><th>類型</th><th>對象</th><th>狀態</th></tr></thead>
         <tbody>${ov.recent.map(n => `<tr title="${esc(n.body || '')}"><td>${esc(d(n.at))} ${esc(new Intl.DateTimeFormat('zh-TW', { timeZone: 'Asia/Taipei', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(n.at)))}</td><td>${esc(KIND[n.kind] || n.kind)}${n.channel === 'mail' ? ' <span class="badge">Email</span>' : ''}</td>
           <td>${esc(n.name)}${n.event ? '<div class="dim">' + esc(n.event) + '</div>' : ''}</td><td><span class="badge ${NST[n.status][1]}">${NST[n.status][0]}</span>${n.error ? '<div class="dim">' + esc(WHY[n.error] || n.error) + '</div>' : ''}</td></tr>`).join('') || '<tr><td colspan="4" class="empty">還沒有通知紀錄</td></tr>'}</tbody></table></div>
-        <div class="card pad" style="margin-top:16px"><b>系統會自動發送</b><p class="sub" style="margin-top:6px;line-height:1.8">錄取：錄取後約 2 分鐘（同一人連續錄取多班會合併成一則）<br>前一天提醒：每天 18:00 通知隔天有班的人<br>未簽退：班次結束 30 分鐘後仍未簽退（沒有班次則上班 10 小時後）<br>薪資單：發布後約 2 分鐘<br>沒有綁定 LINE 的人不會收到，紀錄會顯示「本人未綁定」。<br>錄取通知另外寄 Email 給有 Email 的人（標示 Email，不佔 LINE 額度；本月已寄 ${ov.mail_month || 0} 封）。</p></div>
+        <div class="card pad" style="margin-top:16px"><b>系統會自動發送</b><p class="sub" style="margin-top:6px;line-height:1.8">錄取：錄取後約 2 分鐘（同一人連續錄取多班會合併成一則）<br>前一天提醒：每天 18:00 通知隔天有班的人<br>未簽退：班次結束 30 分鐘後仍未簽退（沒有班次則上班 10 小時後）<br>薪資單：發布後約 2 分鐘<br>沒有綁定 LINE 的人不會收到，紀錄會顯示「本人未綁定」。<br>Email 通知另外在「Email 通知」分頁設定（標示 Email，不佔 LINE 額度；本月已寄 ${ov.mail_month || 0} 封）。</p></div>
       </div><div>
         <form id="lf" class="card pad"><b>設定</b>
           <label for="bid">官方帳號 ID（@ 開頭）</label><input id="bid" type="text" autocapitalize="none" value="${esc(ov.basic_id || '')}" placeholder="@123abcde">
@@ -2095,6 +2122,10 @@ async function viewSettings(tab) {
     f('hf').onsubmit = async ev => { ev.preventDefault(); const r = await rpc('admin_holidays', { p_set: { day: $('hd').value, name: $('hn').value.trim() } }); if (r.ok === false) { $('dm').innerHTML = '<div class="msg err">日期或名稱有誤。</div>'; return; } flash('ok', '已新增。'); viewSettings('holidays'); };
     on('[data-del]', 'click', async (ev, b) => { await rpc('admin_holidays', { p_set: { day: b.dataset.del, name: '' } }); flash('ok', '已刪除 ' + d(b.dataset.del) + '。'); viewSettings('holidays'); });
   }
+  if (f('mnf')) f('mnf').onsubmit = async ev => { ev.preventDefault();
+    const r = await rpc('admin_mail_notify', { p_patch: { enabled: $('mnon').checked, kinds: [...document.querySelectorAll('[data-mk]')].filter(c => c.checked).map(c => c.dataset.mk) } });
+    if (!r.ok) { $('mnm').innerHTML = '<div class="msg err">儲存失敗。</div>'; return; }
+    flash('ok', 'Email 通知設定已儲存。'); viewSettings('mail'); };
   if (f('lf')) {
     $('lf').onsubmit = async ev => { ev.preventDefault(); const r = await rpc('admin_line_settings', { p_patch: { basic_id: $('bid').value, enabled: $('len').checked } });
       if (!r.ok) { $('lm').innerHTML = '<div class="msg err">官方帳號 ID 格式不正確，應像 @123abcde。</div>'; return; } flash('ok', 'LINE 設定已儲存。'); viewSettings('line'); };

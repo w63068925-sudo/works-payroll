@@ -912,5 +912,43 @@ begin
     if (public.admin_add_attendance_times(atok, e46, p46::text, d46, '10:00', '')->>'ok')::boolean is not true then fails := fails || ' [46k add by id]'; end if;
   end;
 
-  if fails = '' then raise exception 'PASS 全部 46 組測試通過'; else raise exception 'FAIL%', fails; end if;
+  -- 47：Email 通知開關：只開錄取時不寄提醒；打開後提醒、未簽退複製 Email 版；寄送依優先順序；關閉後未寄的標為不寄
+  declare e47 uuid; p47 uuid; h47 uuid; ap47 uuid; at47 uuid; d47 date := (now() at time zone 'Asia/Taipei')::date;
+    v_url0 text := public.setting('mail_webapp_url'); v_key0 text := public.setting('mail_key'); v_on0 text := public.setting('mail_notify'); v_kinds0 text := public.setting('mail_notify_kinds');
+  begin
+    insert into public.events(employer_id, name, start_date, end_date, default_hourly_rate) values (emp, '回歸47', d47, d47 + 1, 200) returning id into e47;
+    insert into public.people(national_id, name, birth_date, profile_source, email) values ('Z999990471', '測試四七', '2000-01-01', 'test', 'r47@example.com') returning id into p47;
+    insert into public.shifts(event_id, work_date, start_time, end_time, role, headcount) values (e47, d47 + 1, '10:00', '12:00', 'A', 5) returning id into h47;
+    insert into public.applications(event_id, person_id, status) values (e47, p47, 'active') returning id into ap47;
+    if public.admin_mail_notify('bad', null)->>'error' is distinct from 'session' then fails := fails || ' [47a session]'; end if;
+    if public.admin_mail_notify(atok, '{"enabled":true,"kinds":["x"]}')->>'error' is distinct from 'bad_kinds' then fails := fails || ' [47b bad kind]'; end if;
+    perform public.admin_mail_notify(atok, '{"enabled":true,"kinds":["accepted"]}');
+    insert into public.application_shifts(application_id, shift_id, status) values (ap47, h47, 'accepted');
+    if not exists (select 1 from public.notifications where person_id = p47 and kind = 'accepted' and channel = 'mail') then fails := fails || ' [47c accept mail]'; end if;
+    perform public.notify_enqueue_reminders();
+    if exists (select 1 from public.notifications where person_id = p47 and kind = 'reminder' and channel = 'mail') then fails := fails || ' [47d reminder off]'; end if;
+    delete from public.notifications where person_id = p47 and kind = 'reminder';
+    perform public.admin_mail_notify(atok, '{"enabled":true,"kinds":["accepted","reminder","checkout","payslip","docs"]}');
+    perform public.notify_enqueue_reminders();
+    if (select count(*) from public.notifications where person_id = p47 and kind = 'reminder' and channel = 'mail' and body like '%回歸47%') <> 1 then fails := fails || ' [47e reminder mail]'; end if;
+    insert into public.attendance(person_id, event_id, work_date, clock_in, source) values (p47, e47, d47, now() - interval '11 hours', 'qr') returning id into at47;
+    perform public.notify_enqueue_checkout();
+    if (select count(*) from public.notifications where ref_id = at47 and kind = 'checkout' and channel = 'mail') <> 1 then fails := fails || ' [47f checkout mail]'; end if;
+    update public.app_settings set value = 'https://example.invalid/exec' where key = 'mail_webapp_url';
+    update public.app_settings set value = 'regression-mail-key' where key = 'mail_key';
+    update public.notifications set send_after = now() where person_id = p47 and channel = 'mail';
+    perform public.mail_flush();
+    if exists (select 1 from public.notifications where person_id = p47 and channel = 'mail' and status <> 'sending') then fails := fails || ' [47g sending]'; end if;
+    if not exists (select 1 from public.notifications where person_id = p47 and channel = 'mail' and kind = 'checkout' and body like '測試四七 你好%簽退%') then fails := fails || ' [47h checkout text]'; end if;
+    insert into public.notifications(person_id, event_id, kind, channel, dedupe_key) values (p47, e47, 'docs', 'mail', 'mail:docs:test47');
+    perform public.admin_mail_notify(atok, '{"enabled":false,"kinds":["accepted"]}');
+    if (select status || error from public.notifications where dedupe_key = 'mail:docs:test47') <> 'skippeddisabled' then fails := fails || ' [47i disable]'; end if;
+    if has_function_privilege('anon', 'public.mail_mirror(text)', 'execute') or has_function_privilege('anon', 'public.mail_kind_on(text)', 'execute') then fails := fails || ' [47j grants]'; end if;
+    update public.app_settings set value = v_url0 where key = 'mail_webapp_url';
+    update public.app_settings set value = v_key0 where key = 'mail_key';
+    update public.app_settings set value = v_on0 where key = 'mail_notify';
+    update public.app_settings set value = v_kinds0 where key = 'mail_notify_kinds';
+  end;
+
+  if fails = '' then raise exception 'PASS 全部 47 組測試通過'; else raise exception 'FAIL%', fails; end if;
 end $$;
