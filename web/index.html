@@ -149,6 +149,7 @@ input[type=checkbox],input[type=radio]{accent-color:var(--ink)}
 <script>
 const API = 'https://rxekuiadnzjfvjcgmrxr.supabase.co/rest/v1/rpc/';
 const FN = 'https://rxekuiadnzjfvjcgmrxr.supabase.co/functions/v1/docs';
+const LINE_FN = 'https://rxekuiadnzjfvjcgmrxr.supabase.co/functions/v1/line';
 const KEY = 'sb_publishable_ZQtUdhkpsPV_XhIkI1K05A_mDaLNsQQ';
 const app = document.getElementById('app');
 const state = { token: null, person: null, payslips: [], year: 'all', ticket: null, join: null };
@@ -319,7 +320,7 @@ function gateItems(inc) {
 }
 
 async function viewList() {
-  state.onLinked = null;
+  state.onLinked = null; state.lineTo = 'home';
   document.title = '我的薪資｜沃克思';
   app.innerHTML = brand + '<div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>';
   let r;
@@ -675,7 +676,7 @@ async function viewDocs(message) {
   document.title = '上傳證件｜沃克思';
   let lineGate = false;
   try { const pr = await rpc('payroll_profile', { p_token: state.token }); if (pr.ok) { lineGate = pr.profile.require_line && !pr.profile.linked; state.reqEmail = pr.profile.require_email !== false; } } catch (e) {}
-  state.onLinked = lineGate ? () => viewDocs('LINE 已綁定，請繼續上傳證件。') : null;
+  state.onLinked = lineGate ? () => viewDocs('LINE 已綁定，請繼續上傳證件。') : null; state.lineTo = 'docs';
   app.innerHTML = brand + `<h1>上傳證件影本</h1>
     <p class="sub">加保勞保和匯款需要核對。照片只有你本人和沃克思的管理人員看得到。</p>
     ${message ? '<div class="msg ok">' + esc(message) + '</div>' : ''}
@@ -702,7 +703,7 @@ async function viewProfile(message, focusLine, gate) {
   const p = r.profile;
   state.reqEmail = p.require_email !== false;
   const lineGate = p.require_line && !p.linked;
-  state.onLinked = lineGate ? () => viewProfile('LINE 已綁定，可以繼續補資料。') : null;
+  state.onLinked = lineGate ? () => viewProfile('LINE 已綁定，可以繼續補資料。') : null; state.lineTo = 'profile';
   app.innerHTML = brand + `
     <button class="link" id="back">← 返回列表</button>
     <h1 style="margin-top:8px">我的資料</h1>
@@ -829,7 +830,7 @@ async function viewRecruit(message) {
     <button class="btn ghost" id="tolist">查看我的排班與薪資</button>
     <p class="foot">錄取結果會顯示在「我的排班」。已錄取的班次如需取消，請聯絡活動負責人。</p>`;
   bindDocs();
-  if (document.getElementById('linebox')) { lockDocsForLine(); state.onLinked = () => viewRecruit('LINE 已綁定，可以繼續報名。'); renderLine(); }
+  if (document.getElementById('linebox')) { lockDocsForLine(); state.onLinked = () => viewRecruit('LINE 已綁定，可以繼續報名。'); state.lineTo = 'recruit'; renderLine(); }
   document.getElementById('tolist').addEventListener('click', viewList);
   const wd = document.getElementById('wd');
   if (wd) wd.addEventListener('click', async () => {
@@ -913,9 +914,30 @@ async function renderLine(code) {
     u.addEventListener('click', async () => { if (!u.dataset.sure) { u.dataset.sure = '1'; u.textContent = '確定解除？再按一次'; return; } await rpc('payroll_line_unlink', { p_token: state.token }); renderLine(); });
     return;
   }
+  const useCode = async () => { const r = await rpc('payroll_line_code', { p_token: state.token }); if (r.ok) renderLine(r.code); };
+  // 管理員選「LINE 登入」：主要按鈕走 LINE 官方授權頁；驗證碼留一個備用入口
+  if (!code && st.method === 'login' && !state.lineLoginOff) {
+    box.innerHTML = `<p class="sub">綁定後，錄取通知、上班前一天提醒和薪資單發布都會直接傳到你的 LINE。按下按鈕會開啟 LINE 的授權畫面，按「許可」就完成，不用輸入任何號碼。</p>
+      <button class="btn" id="lnlogin" style="background:#06c755;border-color:#06c755">用 LINE 綁定</button><div id="lnmsg"></div>
+      <button class="link" id="lncode" style="margin-top:10px;font-size:13px">無法使用 LINE 授權？改用驗證碼綁定</button>`;
+    document.getElementById('lncode').addEventListener('click', useCode);
+    const btn = document.getElementById('lnlogin');
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        const res = await fetch(LINE_FN, { method: 'POST', headers: { 'Content-Type': 'application/json', apikey: KEY }, body: JSON.stringify({ action: 'login_start', token: state.token, to: state.lineTo || 'home', join: state.lineTo === 'recruit' ? state.join || '' : '' }) });
+        const r = await res.json();
+        if (r.ok && r.url) { location.href = r.url; return; }
+        if (r.error === 'not_configured') { state.lineLoginOff = true; return renderLine(); }
+        document.getElementById('lnmsg').innerHTML = '<div class="msg err">' + (r.error === 'session' ? '登入已逾時，請重新登入。' : r.error === 'too_many' ? '嘗試太多次，請 10 分鐘後再試，或改用驗證碼。' : '暫時無法開啟 LINE 授權，請改用驗證碼。') + '</div>';
+      } catch (err) { document.getElementById('lnmsg').innerHTML = '<div class="msg err">網路連線失敗，請再試一次。</div>'; }
+      btn.disabled = false;
+    });
+    return;
+  }
   if (!code) {
     box.innerHTML = `<p class="sub">綁定後，錄取通知、上班前一天提醒和薪資單發布都會直接傳到你的 LINE。</p><button class="btn" id="mkcode">開始綁定</button>`;
-    document.getElementById('mkcode').addEventListener('click', async () => { const r = await rpc('payroll_line_code', { p_token: state.token }); if (r.ok) renderLine(r.code); });
+    document.getElementById('mkcode').addEventListener('click', useCode);
     return;
   }
   const enc = encodeURIComponent(id);
@@ -1001,6 +1023,21 @@ async function viewCheckin(action, ack) {
   try { if (state.token && localStorage.getItem('payroll_token_keep') === state.token) rpc('payroll_remember', { p_token: state.token }).catch(() => {}); } catch (e) {}
   const qs = new URLSearchParams(location.search), code = qs.get('k'), join = qs.get('join');
   let codeMsg = null;
+  // 從 LINE 授權頁回來：顯示結果，回到原本的畫面（報名、補資料、上傳證件或首頁）
+  const lineRes = qs.get('line');
+  if (lineRes) {
+    try { history.replaceState(null, '', location.pathname + (join ? '?join=' + encodeURIComponent(join) : '')); } catch (e) {}
+    const ok = lineRes === 'ok', to = qs.get('to');
+    const lmsg = ok ? 'LINE 綁定完成，之後的通知會傳到你的 LINE。' : ({ cancel: '你在 LINE 授權畫面取消了，還沒有綁定。', expired: 'LINE 授權逾時，請再按一次「用 LINE 綁定」。' }[lineRes] || 'LINE 綁定沒有成功，請再試一次，或改用驗證碼綁定。');
+    if (join) saveJoin(join);
+    if (!state.token) return viewLogin(ok ? 'LINE 綁定完成，請登入。' : lmsg);
+    if (to === 'docs') return viewDocs(lmsg);
+    if (to === 'profile') return viewProfile(lmsg);
+    if (to === 'recruit' && state.join) return viewRecruit(lmsg);
+    await viewList();
+    const h = app.querySelector('h1'); if (h) h.insertAdjacentHTML('beforebegin', '<div class="msg ' + (ok ? 'ok' : 'err') + '">' + esc(lmsg) + '</div>');
+    return;
+  }
   // 報名碼留在網址：從 LINE 轉開 Safari、重新整理、轉傳連結都還帶得到（報名碼本來就公開貼在群組）
   if (join) saveJoin(join);
   if (code) {

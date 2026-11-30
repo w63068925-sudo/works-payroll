@@ -427,7 +427,7 @@ declare v_actor text := public.admin_actor(p_token, 'settings');
 begin
   if v_actor is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
   -- 只算 LINE（LINE 每月額度）；Email 另外統計
-  return jsonb_build_object('ok', true, 'basic_id', public.setting('line_basic_id'), 'enabled', coalesce(public.setting('line_enabled'), 'true') = 'true',
+  return jsonb_build_object('ok', true, 'basic_id', public.setting('line_basic_id'), 'enabled', coalesce(public.setting('line_enabled'), 'true') = 'true', 'bind_method', coalesce(public.setting('line_bind_method'), 'code'),
     'linked', (select count(*) from public.people where line_user_id is not null), 'people', (select count(*) from public.people),
     'pending', (select count(*) from public.notifications where status = 'pending' and channel = 'line'),
     'month', (select jsonb_build_object('sent', count(*) filter (where status = 'sent'), 'skipped', count(*) filter (where status = 'skipped'), 'failed', count(*) filter (where status = 'failed'))
@@ -448,12 +448,15 @@ AS $function$
 declare v_actor text := public.admin_actor(p_token, 'settings'); v_id text;
 begin
   if v_actor is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
+  -- 先檢查再寫入，避免部分欄位已存
+  if p_patch ? 'bind_method' and coalesce(p_patch->>'bind_method', '') not in ('code', 'login') then return jsonb_build_object('ok', false, 'error', 'bad_method'); end if;
   if p_patch ? 'basic_id' then
     v_id := lower(btrim(coalesce(p_patch->>'basic_id', '')));
     if v_id <> '' and left(v_id, 1) <> '@' then v_id := '@' || v_id; end if;
     if v_id <> '' and v_id !~ '^@[a-z0-9._-]{3,30}$' then return jsonb_build_object('ok', false, 'error', 'bad_basic_id'); end if;
     update public.app_settings set value = nullif(v_id, '') where key = 'line_basic_id';
   end if;
+  if p_patch ? 'bind_method' then update public.app_settings set value = p_patch->>'bind_method' where key = 'line_bind_method'; end if;
   if p_patch ? 'enabled' then update public.app_settings set value = case when (p_patch->>'enabled')::boolean then 'true' else 'false' end where key = 'line_enabled'; end if;
   insert into public.audit_log(actor, action, table_name, detail) values (v_actor, 'line_settings', 'app_settings', p_patch);
   return jsonb_build_object('ok', true);
@@ -2271,7 +2274,7 @@ declare v_pid uuid := public.payroll_session_person(p_token);
 begin
   if v_pid is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
   return (select jsonb_build_object('ok', true, 'linked', p.line_user_id is not null, 'linked_at', p.line_linked_at,
-    'basic_id', public.setting('line_basic_id')) from public.people p where p.id = v_pid);
+    'basic_id', public.setting('line_basic_id'), 'method', coalesce(public.setting('line_bind_method'), 'code')) from public.people p where p.id = v_pid);
 end $function$
 ;
 
@@ -4534,3 +4537,51 @@ grant execute on function public.admin_person(text, uuid) to anon, authenticated
 revoke all on function public.notify_tick() from public, anon, authenticated;
 revoke all on function public.notify_enqueue_reminders() from public, anon, authenticated;
 revoke all on function public.notify_enqueue_checkout() from public, anon, authenticated;
+
+-- LINE 綁定方式（2026-11-30）：app_settings.line_bind_method（code／login），line_login_states 表（一次性 state 雜湊、PKCE verifier、nonce，10 分鐘有效，RLS 開啟無政策）
+create or replace function public.line_login_start(p_token text, p_state_hash text, p_verifier text, p_nonce text, p_return jsonb) returns jsonb
+ language plpgsql security definer set search_path to ''
+as $function$
+declare v_pid uuid := public.payroll_session_person(p_token);
+begin
+  if v_pid is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
+  if coalesce(p_state_hash, '') !~ '^[0-9a-f]{64}$' or length(coalesce(p_verifier, '')) not between 43 and 128 or length(coalesce(p_nonce, '')) not between 16 and 128 then
+    return jsonb_build_object('ok', false, 'error', 'bad_request');
+  end if;
+  delete from public.line_login_states where expires_at < now();
+  if (select count(*) from public.line_login_states where person_id = v_pid) >= 5 then return jsonb_build_object('ok', false, 'error', 'too_many'); end if;
+  insert into public.line_login_states(state_hash, person_id, code_verifier, nonce, return_to, expires_at)
+  values (p_state_hash, v_pid, p_verifier, p_nonce, coalesce(p_return, '{}'::jsonb), now() + interval '10 minutes');
+  return jsonb_build_object('ok', true);
+end $function$;
+
+create or replace function public.line_login_take(p_state_hash text) returns jsonb
+ language plpgsql security definer set search_path to ''
+as $function$
+declare s public.line_login_states;
+begin
+  delete from public.line_login_states where state_hash = coalesce(p_state_hash, '') returning * into s;
+  if s.state_hash is null or s.expires_at < now() then return jsonb_build_object('ok', false, 'error', 'expired'); end if;
+  return jsonb_build_object('ok', true, 'person_id', s.person_id, 'verifier', s.code_verifier, 'nonce', s.nonce, 'return_to', s.return_to);
+end $function$;
+
+create or replace function public.line_bind_person(p_person uuid, p_user text) returns jsonb
+ language plpgsql security definer set search_path to ''
+as $function$
+declare v_name text;
+begin
+  if coalesce(p_user, '') !~ '^U[0-9a-f]{32}$' then return jsonb_build_object('ok', false, 'error', 'bad_user'); end if;
+  perform pg_advisory_xact_lock(hashtext('line_link'));
+  if not exists (select 1 from public.people where id = p_person and disabled_at is null) then return jsonb_build_object('ok', false, 'error', 'no_person'); end if;
+  delete from public.line_link_codes where person_id = p_person;
+  update public.people set line_user_id = null, line_linked_at = null where line_user_id = p_user and id <> p_person;
+  update public.people set line_user_id = p_user, line_linked_at = now() where id = p_person returning name into v_name;
+  insert into public.audit_log(actor, action, table_name, row_id, detail) values (p_person::text, 'line_linked', 'people', p_person, jsonb_build_object('via', 'line_login'));
+  return jsonb_build_object('ok', true, 'name', v_name);
+end $function$;
+revoke all on function public.line_login_start(text, text, text, text, jsonb) from public, anon, authenticated;
+revoke all on function public.line_login_take(text) from public, anon, authenticated;
+revoke all on function public.line_bind_person(uuid, text) from public, anon, authenticated;
+grant execute on function public.line_login_start(text, text, text, text, jsonb) to service_role;
+grant execute on function public.line_login_take(text) to service_role;
+grant execute on function public.line_bind_person(uuid, text) to service_role;

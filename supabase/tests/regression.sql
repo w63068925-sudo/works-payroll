@@ -976,5 +976,34 @@ begin
        or has_function_privilege('anon', 'public.notify_tick()', 'execute') or has_function_privilege('anon', 'public.notify_enqueue_reminders()', 'execute') then fails := fails || ' [48h grants]'; end if;
   end;
 
-  if fails = '' then raise exception 'PASS 全部 48 組測試通過'; else raise exception 'FAIL%', fails; end if;
+  -- 49：LINE 登入綁定：一次性 state（雜湊、10 分鐘、用過即失效、每人最多 5 個）、綁定會把同一個 LINE 從別人身上移過來、設定先檢查再寫入、權限
+  declare p49 uuid; p49b uuid; t49 text := encode(extensions.gen_random_bytes(16), 'hex'); h49 text := encode(extensions.digest('state49', 'sha256'), 'hex'); r49 jsonb; i49 int;
+    u49 text := 'U' || repeat('a', 32); v_m49 text := public.setting('line_bind_method'); v_b49 text := public.setting('line_basic_id');
+  begin
+    insert into public.people(national_id, name, birth_date, profile_source) values ('Z999990491', '測試四九', '2000-01-01', 'test') returning id into p49;
+    insert into public.people(national_id, name, birth_date, profile_source, line_user_id) values ('Z999990492', '測試四九乙', '2000-01-01', 'test', u49) returning id into p49b;
+    insert into public.sessions(token_hash, person_id, expires_at) values (encode(extensions.digest(t49, 'sha256'), 'hex'), p49, now() + interval '1 hour');
+    if public.line_login_start('bad', h49, repeat('v', 50), repeat('n', 20), '{}')->>'error' is distinct from 'session' then fails := fails || ' [49a session]'; end if;
+    if public.line_login_start(t49, 'nothex', repeat('v', 50), repeat('n', 20), '{}')->>'error' is distinct from 'bad_request' then fails := fails || ' [49b bad]'; end if;
+    if (public.line_login_start(t49, h49, repeat('v', 50), repeat('n', 20), '{"to":"docs"}')->>'ok')::boolean is not true then fails := fails || ' [49c start]'; end if;
+    r49 := public.line_login_take(h49);
+    if (r49->>'person_id')::uuid is distinct from p49 or r49->>'verifier' <> repeat('v', 50) or r49->'return_to'->>'to' <> 'docs' then fails := fails || ' [49d take]'; end if;
+    if public.line_login_take(h49)->>'error' is distinct from 'expired' then fails := fails || ' [49e one-time]'; end if;
+    for i49 in 1..5 loop perform public.line_login_start(t49, encode(extensions.digest('s' || i49, 'sha256'), 'hex'), repeat('v', 50), repeat('n', 20), '{}'); end loop;
+    if public.line_login_start(t49, encode(extensions.digest('s6', 'sha256'), 'hex'), repeat('v', 50), repeat('n', 20), '{}')->>'error' is distinct from 'too_many' then fails := fails || ' [49f limit]'; end if;
+    insert into public.line_login_states(state_hash, person_id, code_verifier, nonce, expires_at) values (encode(extensions.digest('old', 'sha256'), 'hex'), p49, repeat('v', 50), repeat('n', 20), now() - interval '1 minute');
+    if public.line_login_take(encode(extensions.digest('old', 'sha256'), 'hex'))->>'error' is distinct from 'expired' then fails := fails || ' [49g expired]'; end if;
+    if public.line_bind_person(p49, 'bad')->>'error' is distinct from 'bad_user' then fails := fails || ' [49h bad user]'; end if;
+    r49 := public.line_bind_person(p49, u49);
+    if (r49->>'ok')::boolean is not true or (select line_user_id from public.people where id = p49) <> u49 or (select line_user_id from public.people where id = p49b) is not null then fails := fails || ' [49i bind moves]'; end if;
+    r49 := public.admin_line_settings(atok, '{"bind_method":"x","basic_id":"@zzz999"}');
+    if r49->>'error' is distinct from 'bad_method' or public.setting('line_basic_id') = '@zzz999' then fails := fails || ' [49j validate first]'; end if;
+    perform public.admin_line_settings(atok, '{"bind_method":"login"}');
+    if public.payroll_line_status(t49)->>'method' <> 'login' then fails := fails || ' [49k method]'; end if;
+    if has_function_privilege('anon', 'public.line_login_take(text)', 'execute') or has_function_privilege('anon', 'public.line_bind_person(uuid,text)', 'execute') or has_table_privilege('anon', 'public.line_login_states', 'select') then fails := fails || ' [49l grants]'; end if;
+    update public.app_settings set value = v_m49 where key = 'line_bind_method';
+    update public.app_settings set value = v_b49 where key = 'line_basic_id';
+  end;
+
+  if fails = '' then raise exception 'PASS 全部 49 組測試通過'; else raise exception 'FAIL%', fails; end if;
 end $$;

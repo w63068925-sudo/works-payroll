@@ -1,6 +1,8 @@
 // LINE 官方帳號：接收 Webhook（綁定）、發送通知、檢查連線狀態。
 // 需要的 Edge Function Secrets：LINE_CHANNEL_SECRET，以及 LINE_CHANNEL_ID（用 ID＋secret 自動換 15 分鐘的無狀態 token）
 // 或 LINE_CHANNEL_ACCESS_TOKEN（長期 token，有設就優先用）。部署時 verify_jwt = false，本函式自行驗證。
+// LINE 登入綁定（選用）：LINE_LOGIN_CHANNEL_ID、LINE_LOGIN_CHANNEL_SECRET（LINE Login channel，須與官方帳號同一個 Provider，
+// 拿到的 LINE userId 才會和官方帳號一致）。回呼網址：<SUPABASE_URL>/functions/v1/line/login-callback
 import { createClient } from "npm:@supabase/supabase-js@2";
 
 const cors = {
@@ -14,6 +16,15 @@ const SECRET = Deno.env.get("LINE_CHANNEL_SECRET") ?? "";
 const LONG_TOKEN = Deno.env.get("LINE_CHANNEL_ACCESS_TOKEN") ?? "";
 const CHANNEL_ID = Deno.env.get("LINE_CHANNEL_ID") ?? "";
 const CONFIGURED = !!SECRET && (!!LONG_TOKEN || !!CHANNEL_ID);
+const LOGIN_ID = Deno.env.get("LINE_LOGIN_CHANNEL_ID") ?? "";
+const LOGIN_SECRET = Deno.env.get("LINE_LOGIN_CHANNEL_SECRET") ?? "";
+const LOGIN_READY = !!LOGIN_ID && !!LOGIN_SECRET;
+const CALLBACK = (Deno.env.get("SUPABASE_URL") ?? "") + "/functions/v1/line/login-callback";
+const b64url = (u: Uint8Array) => btoa(String.fromCharCode(...u)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const randomB64 = (n: number) => b64url(crypto.getRandomValues(new Uint8Array(n)));
+const sha256 = async (t: string) => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(t)));
+const hex = (u: Uint8Array) => [...u].map((x) => x.toString(16).padStart(2, "0")).join("");
+const RETURN_TO = ["home", "docs", "profile", "recruit"];
 // 沒有長期 token 時，用頻道 ID＋secret 換無狀態 token（15 分鐘有效，快到期前重換）
 let cached = { token: "", exp: 0 };
 let refreshing: Promise<string> | null = null;   // 同時有多個請求時只換一次
@@ -86,8 +97,44 @@ async function flush() {
   return { ok: true, sent, failed };
 }
 
+// LINE 登入回呼：取出一次性 state → 用授權碼＋PKCE 換 id_token → 交給 LINE 驗證（含 nonce）→ 綁定 → 導回網站
+async function loginCallback(url: URL): Promise<Response> {
+  const site = await siteUrl();
+  const back = (ok: boolean, why: string, ret: Record<string, unknown> = {}) => {
+    const q = new URLSearchParams({ line: ok ? "ok" : why });
+    if (typeof ret.to === "string" && RETURN_TO.includes(ret.to)) q.set("to", ret.to);
+    if (typeof ret.join === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(ret.join)) q.set("join", ret.join);
+    return new Response(null, { status: 302, headers: { Location: (site || "/") + (site.includes("?") ? "&" : "?") + q.toString(), "Cache-Control": "no-store" } });
+  };
+  const state = url.searchParams.get("state") ?? "", code = url.searchParams.get("code") ?? "";
+  if (!LOGIN_READY || !state) return back(false, "fail");
+  const { data: st, error } = await sb.rpc("line_login_take", { p_state_hash: hex(await sha256(state)) });
+  if (error || !st?.ok) return back(false, "expired");
+  const ret = (st.return_to ?? {}) as Record<string, unknown>;
+  if (!code) return back(false, url.searchParams.get("error") === "access_denied" ? "cancel" : "fail", ret);
+  try {
+    const tok = await fetch("https://api.line.me/oauth2/v2.1/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "authorization_code", code, redirect_uri: CALLBACK, client_id: LOGIN_ID, client_secret: LOGIN_SECRET, code_verifier: st.verifier }) });
+    if (!tok.ok) return back(false, "fail", ret);
+    const t = await tok.json();
+    const ver = await fetch("https://api.line.me/oauth2/v2.1/verify", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ id_token: String(t.id_token ?? ""), client_id: LOGIN_ID, nonce: st.nonce }) });
+    if (!ver.ok) return back(false, "fail", ret);
+    const v = await ver.json();
+    if (v.aud !== LOGIN_ID || typeof v.sub !== "string") return back(false, "fail", ret);
+    const { data: b, error: bErr } = await sb.rpc("line_bind_person", { p_person: st.person_id, p_user: v.sub });
+    if (bErr || !b?.ok) return back(false, "fail", ret);
+    return back(true, "ok", ret);
+  } catch { return back(false, "fail", ret); }
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
+  if (req.method === "GET") {
+    const url = new URL(req.url);
+    if (url.pathname.endsWith("/login-callback")) return loginCallback(url);
+    return json({ ok: false }, 404);
+  }
   if (req.method !== "POST") return json({ ok: false }, 405);
   const raw = await req.text();
 
@@ -124,20 +171,35 @@ Deno.serve(async (req: Request) => {
   // 2. 系統呼叫
   let b: Record<string, unknown> = {};
   try { b = JSON.parse(raw); } catch { return json({ ok: false, error: "bad_request" }, 400); }
+  // 工讀生開始 LINE 登入綁定（用工讀生登入憑證，在資料庫確認）
+  if (b.action === "login_start") {
+    if (!LOGIN_READY) return json({ ok: false, error: "not_configured" });
+    const ret: Record<string, string> = {};
+    if (typeof b.to === "string" && RETURN_TO.includes(b.to)) ret.to = b.to;
+    if (typeof b.join === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(b.join)) ret.join = b.join;
+    const state = randomB64(32), verifier = randomB64(48), nonce = randomB64(24);
+    const { data, error } = await sb.rpc("line_login_start", { p_token: String(b.token ?? ""), p_state_hash: hex(await sha256(state)), p_verifier: verifier, p_nonce: nonce, p_return: ret });
+    if (error) return json({ ok: false, error: "db" });
+    if (!data?.ok) return json(data ?? { ok: false });
+    const q = new URLSearchParams({ response_type: "code", client_id: LOGIN_ID, redirect_uri: CALLBACK, state, scope: "openid profile", nonce,
+      bot_prompt: "aggressive", code_challenge: b64url(await sha256(verifier)), code_challenge_method: "S256" });
+    return json({ ok: true, url: "https://access.line.me/oauth2/v2.1/authorize?" + q.toString() });
+  }
   const cronOk = (await sb.rpc("line_cron_ok", { p_token: req.headers.get("x-cron-token") ?? "" })).data === true;
-  const { data: admin } = b.admin_token ? await sb.rpc("admin_actor", { p_token: String(b.admin_token) }) : { data: null };
+  const { data: admin } = b.admin_token ? await sb.rpc("admin_actor", { p_token: String(b.admin_token), p_perm: "settings" }) : { data: null };
   if (!cronOk && !admin) return json({ ok: false, error: "session" });
 
   if (b.action === "flush") return json(await flush());
   if (b.action === "status" && admin) {
-    if (!CONFIGURED) return json({ ok: true, configured: false, has_secret: !!SECRET, has_channel_id: !!CHANNEL_ID, has_access_token: !!LONG_TOKEN });
-    if (!(await accessToken())) return json({ ok: true, configured: true, valid: false, error: "token_exchange" });
+    const login = { login_configured: LOGIN_READY, login_callback: CALLBACK };
+    if (!CONFIGURED) return json({ ok: true, configured: false, has_secret: !!SECRET, has_channel_id: !!CHANNEL_ID, has_access_token: !!LONG_TOKEN, ...login });
+    if (!(await accessToken())) return json({ ok: true, configured: true, valid: false, error: "token_exchange", ...login });
     const info = await line("/v2/bot/info");
-    if (!info.ok) return json({ ok: true, configured: true, valid: false, error: `http_${info.status}` });
+    if (!info.ok) return json({ ok: true, configured: true, valid: false, error: `http_${info.status}`, ...login });
     const i = await info.json();
     const quota = await (await line("/v2/bot/message/quota")).json().catch(() => ({}));
     const used = await (await line("/v2/bot/message/quota/consumption")).json().catch(() => ({}));
-    return json({ ok: true, configured: true, valid: true, basic_id: i.basicId, name: i.displayName, quota: quota.value ?? null, quota_type: quota.type, used: used.totalUsage ?? null });
+    return json({ ok: true, configured: true, valid: true, basic_id: i.basicId, name: i.displayName, quota: quota.value ?? null, quota_type: quota.type, used: used.totalUsage ?? null, ...login });
   }
   return json({ ok: false, error: "bad_action" }, 400);
 });

@@ -1929,7 +1929,7 @@ function viewPayouts() {
 async function viewSettings(tab) {
   tab = tab || S.filter.settings || 'company';
   S.filter.settings = tab;
-  const TABS = [['company', '公司資料'], ['recruit', '報名方式'], ['line', 'LINE 通知'], ['mail', 'Email 通知'], ['holidays', '國定假日'], ['wages', '最低工資'], ['admins', '人員權限']]
+  const TABS = [['company', '公司資料'], ['recruit', '報名方式'], ['line', 'LINE 通知'], ['mail', 'Email 通知'], ['holidays', '國定假日'], ['wages', '最低工資'], ['devlog', '開發歷程'], ['admins', '人員權限']]
     .filter(([k]) => k === 'admins' ? can('admin') : can('settings'));
   if (!TABS.some(([k]) => k === tab)) { tab = TABS.length ? TABS[0][0] : 'company'; S.filter.settings = tab; }
   let body = '';
@@ -1994,6 +1994,13 @@ async function viewSettings(tab) {
       <form id="wf" class="card pad"><b>新增或修改</b><p class="sub" style="margin:4px 0 0">依勞動部公告填寫。算薪時會用工作日當天適用的金額檢查時薪。</p>
       <label for="wd">生效日</label><input id="wd" type="date" required><label for="wh">每小時最低工資</label><input id="wh" type="text" inputmode="decimal" required>
       <label for="wm">每月最低工資</label><input id="wm" type="text" inputmode="numeric" required><div id="dm" style="margin-top:12px"></div><button class="btn block">儲存</button></form></div>`;
+  } else if (tab === 'devlog') {
+    // 開發歷程：web/devlog.json（每次開發完成加在最上面，白話說明）
+    let log = [];
+    try { const res = await fetch('devlog.json', { cache: 'no-store' }); log = res.ok ? await res.json() : []; } catch (err) { log = []; }
+    body = `<p class="sub" style="margin-bottom:12px">系統每次的改動，最新的在最上面。</p>` + (Array.isArray(log) && log.length ? log.map(x => `<div class="card pad" style="margin-bottom:10px">
+        <div class="row" style="align-items:baseline;gap:10px"><b>${esc(x.title || '')}</b><span class="dim">${esc(x.date ? d(x.date) : '')}</span></div>
+        <ul class="sub" style="margin:6px 0 0;padding-left:18px;line-height:1.8">${(x.items || []).map(i => '<li>' + esc(i) + '</li>').join('')}</ul></div>`).join('') : '<div class="card empty">讀不到開發歷程，請重新整理。</div>');
   } else if (tab === 'mail') {
     const m = await rpc('admin_mail_notify', { p_patch: null });
     const MK = [['accepted', '錄取', '錄取（或名單制排入）後約 2 分鐘，寄活動名稱與上班時間；契約需要重新確認時也會寄'], ['reminder', '前一天提醒', '每天 18:00 寄給隔天有班的人'],
@@ -2047,8 +2054,19 @@ async function viewSettings(tab) {
         <form id="lf" class="card pad"><b>設定</b>
           <label for="bid">官方帳號 ID（@ 開頭）</label><input id="bid" type="text" autocapitalize="none" value="${esc(ov.basic_id || '')}" placeholder="@123abcde">
           <label style="display:flex;gap:8px;align-items:center;color:var(--ink);margin-top:14px"><input type="checkbox" id="len" ${ov.enabled ? 'checked' : ''}> 啟用自動通知</label>
+          <label for="lbm" style="margin-top:14px">工讀生綁定 LINE 的方式</label>
+          <select id="lbm"><option value="code" ${ov.bind_method !== 'login' ? 'selected' : ''}>驗證碼（網站給 6 碼，傳給官方帳號）</option>
+            <option value="login" ${ov.bind_method === 'login' ? 'selected' : ''} ${st.login_configured ? '' : 'disabled'}>LINE 登入（按「用 LINE 綁定」，在 LINE 授權頁按許可）${st.login_configured ? '' : '：尚未設定'}</option></select>
+          <p class="sub" style="margin:6px 0 0">選 LINE 登入時，工讀生頁仍留一個「改用驗證碼」的備用入口。已綁定的人不受影響。${ov.bind_method === 'login' && !st.login_configured ? '<br><span style="color:var(--warn)">目前選了 LINE 登入但金鑰沒設好，工讀生頁會自動改用驗證碼。</span>' : ''}</p>
           ${lineOff ? '<p class="sub" style="margin:10px 0 0">金鑰還沒設定好，儲存後也不會發出通知；請先完成下方「首次設定步驟」。</p>' : ''}
           <div id="lm" style="margin-top:12px"></div><button class="btn block">儲存</button></form>
+        <div class="card pad" style="margin-top:16px"><b>LINE 登入設定步驟</b>${st.login_configured ? ' <span class="badge ok">已設定</span>' : ''}
+          <ol class="sub" style="margin:6px 0 0;padding-left:18px;line-height:1.8">
+            <li>到 LINE Developers，選<b>現在官方帳號所在的同一個 Provider</b>（不同 Provider 拿到的身分對不上，會收不到通知）。</li>
+            <li>建立「LINE Login」channel，App types 勾 Web app，並把官方帳號設為 Linked LINE Official Account。</li>
+            <li>LINE Login 分頁的 Callback URL 填：<input type="text" readonly value="${esc(st.login_callback || '')}" style="margin-top:4px" onclick="this.select()"></li>
+            <li>把 Channel ID 和 Channel secret 填到 Supabase › Edge Functions › Secrets，名稱分別是 LINE_LOGIN_CHANNEL_ID、LINE_LOGIN_CHANNEL_SECRET。</li>
+            <li>回到這頁重新整理，看到「已設定」後，把綁定方式改成 LINE 登入，再用自己的工讀生帳號試綁一次並傳測試訊息。</li></ol></div>
         <form id="tf" class="card pad" style="margin-top:16px"><b>傳送測試訊息</b><p class="sub" style="margin:4px 0 0">對象必須已在網站綁定 LINE。建議先用你自己的工讀生帳號測試。</p>
           <label for="tid">身分證字號</label><input id="tid" type="text" maxlength="10" autocapitalize="characters">
           <div id="tm" style="margin-top:12px">${lineOff ? '<div class="msg warn">LINE 金鑰設定好後才能傳送測試訊息。</div>' : ''}</div><button class="btn ghost block" ${lineOff ? 'disabled' : ''}>傳送</button></form>
@@ -2127,7 +2145,7 @@ async function viewSettings(tab) {
     if (!r.ok) { $('mnm').innerHTML = '<div class="msg err">儲存失敗。</div>'; return; }
     flash('ok', 'Email 通知設定已儲存。'); viewSettings('mail'); };
   if (f('lf')) {
-    $('lf').onsubmit = async ev => { ev.preventDefault(); const r = await rpc('admin_line_settings', { p_patch: { basic_id: $('bid').value, enabled: $('len').checked } });
+    $('lf').onsubmit = async ev => { ev.preventDefault(); const r = await rpc('admin_line_settings', { p_patch: { basic_id: $('bid').value, enabled: $('len').checked, bind_method: $('lbm').value } });
       if (!r.ok) { $('lm').innerHTML = '<div class="msg err">官方帳號 ID 格式不正確，應像 @123abcde。</div>'; return; } flash('ok', 'LINE 設定已儲存。'); viewSettings('line'); };
     $('tf').onsubmit = async ev => { ev.preventDefault(); const r = await rpc('admin_line_test', { p_national_id: $('tid').value });
       if (!r.ok) { $('tm').innerHTML = '<div class="msg err">' + ({ no_person: '找不到這個身分證字號。', not_linked: '這個人還沒有綁定 LINE。' }[r.error] || '傳送失敗。') + '</div>'; return; }
