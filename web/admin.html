@@ -1526,10 +1526,13 @@ async function exportEventPack(e, step) {
       const docs = DOC_KINDS.map(([kind]) => { const d = (x.docs || {})[kind]; return d && (d.file || d.drive) ? { link: base + '#/doc/' + x.person_id + '/' + kind, text: '開啟' } : '未上傳'; });
       if (!x.name || !x.national_id || !x.birth_date || !x.address || !x.bank_account || docs.includes('未上傳')) warn.add(i);
       return [i + 1, x.name || '', x.national_id || '', x.birth_date ? x.birth_date.replace(/-/g, '/') : '', x.address || '',
-        x.bank_account_name || '', [x.bank_code, x.bank_branch].filter(Boolean).join(' '), x.bank_account || '', ...docs];
+        x.bank_account_name || '', [x.bank_code, x.bank_branch].filter(Boolean).join(' '), x.bank_account || '',
+        ...(r.pay ? [x.net == null ? '' : Number(x.net)] : []), ...docs];
     });
+    // 薪資欄：有活動薪資權限才有；這場活動未作廢薪資單的實發合計，還沒產生薪資單的留空
     const xlsx = buildXlsx([{ name: '人員資料', cols: [{ title: '序號', width: 6, num: true }, { title: '姓名', width: 12 }, { title: '身分證字號', width: 14 }, { title: '生日', width: 12 },
       { title: '地址', width: 44 }, { title: '戶名', width: 12 }, { title: '銀行／分行', width: 14 }, { title: '銀行帳號', width: 18 },
+      ...(r.pay ? [{ title: '薪資（實發）', width: 12, num: true }] : []),
       { title: '身分證正面', width: 12 }, { title: '身分證反面', width: 12 }, { title: '存摺封面', width: 12 }], rows, warnRows: warn }]);
     const safe = t => String(t || '').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 40);
     downloadBlob(xlsx, `人員資料_${safe(e.name)}_${today()}.xlsx`);

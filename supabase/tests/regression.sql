@@ -1026,5 +1026,17 @@ begin
     if has_function_privilege('anon', 'public.line_login_verified(text,text,text)', 'execute') or not has_function_privilege('anon', 'public.payroll_line_login_finish(text,text)', 'execute') then fails := fails || ' [50j grants]'; end if;
   end;
 
-  if fails = '' then raise exception 'PASS 全部 50 組測試通過'; else raise exception 'FAIL%', fails; end if;
+  -- 51：活動人員資料下載附薪資欄：有活動薪資權限才有（未作廢薪資單的實發合計），只有人員權限的看不到
+  declare stok51 text := encode(extensions.gen_random_bytes(16), 'hex'); r51 jsonb;
+  begin
+    r51 := public.admin_event_people_export(atok, ev);
+    if (r51->>'pay')::boolean is not true or (select (x->>'net')::numeric from jsonb_array_elements(r51->'rows') x where (x->>'person_id')::uuid = p3) is distinct from 100 then fails := fails || ' [51a full net]'; end if;
+    insert into public.admin_roles(name, perms) values ('回歸51人員', array['people']);
+    insert into public.admins(username, password_hash, role_id) values ('regression-ppl51', 'x', (select id from public.admin_roles where name = '回歸51人員'));
+    insert into public.admin_sessions(token_hash, admin_id, expires_at) select encode(extensions.digest(stok51, 'sha256'), 'hex'), id, now() + interval '1 hour' from public.admins where username = 'regression-ppl51';
+    r51 := public.admin_event_people_export(stok51, ev);
+    if (r51->>'ok')::boolean is not true or (r51->>'pay')::boolean or exists (select 1 from jsonb_array_elements(r51->'rows') x where x->>'net' is not null) then fails := fails || ' [51b people-only no net]'; end if;
+  end;
+
+  if fails = '' then raise exception 'PASS 全部 51 組測試通過'; else raise exception 'FAIL%', fails; end if;
 end $$;

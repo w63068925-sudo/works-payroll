@@ -2883,12 +2883,15 @@ CREATE OR REPLACE FUNCTION public.admin_event_people_export(p_token text, p_even
  SET search_path TO ''
 AS $function$
 -- 活動人員資料下載：錄取、出勤或有薪資單的人；含個資與證件資訊，先寫紀錄再回傳
-declare v_actor text := public.admin_actor(p_token, 'people'); v_rows jsonb;
+-- 有活動薪資權限才附這場活動的薪資（未作廢薪資單的實發合計）
+declare v_actor text := public.admin_actor(p_token, 'people'); v_rows jsonb; v_pay boolean;
 begin
   if v_actor is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
   if not exists (select 1 from public.events where id = p_event) then return jsonb_build_object('ok', false, 'error', 'not_found'); end if;
+  v_pay := public.admin_has_perm(p_token, 'event_pay');
   select coalesce(jsonb_agg(jsonb_build_object('person_id', p.id, 'name', p.name, 'national_id', p.national_id, 'birth_date', p.birth_date,
       'address', p.address, 'bank_code', p.bank_code, 'bank_branch', p.bank_branch, 'bank_account_name', p.bank_account_name, 'bank_account', p.bank_account,
+      'net', case when v_pay then (select sum(s.net) from public.payslips s where s.person_id = p.id and s.event_id = p_event and s.status <> 'void') end,
       'docs', (select coalesce(jsonb_object_agg(d.kind, jsonb_build_object('file', d.path is not null,
                  'ext', lower(substring(d.path from '\.([A-Za-z0-9]+)$')),
                  'drive', case when d.drive_file_id is not null then 'https://drive.google.com/file/d/' || d.drive_file_id || '/view' end)), '{}'::jsonb)
@@ -2902,9 +2905,9 @@ begin
     union select person_id from public.attendance where event_id = p_event
     union select person_id from public.payslips where event_id = p_event and status <> 'void');
   insert into public.audit_log(actor, action, table_name, row_id, detail)
-  values (v_actor, 'export_event_people', 'events', p_event, jsonb_build_object('rows', jsonb_array_length(v_rows),
+  values (v_actor, 'export_event_people', 'events', p_event, jsonb_build_object('rows', jsonb_array_length(v_rows), 'with_pay', v_pay,
     'people', (select coalesce(jsonb_agg(x->'person_id'), '[]'::jsonb) from jsonb_array_elements(v_rows) x)));
-  return jsonb_build_object('ok', true, 'rows', v_rows);
+  return jsonb_build_object('ok', true, 'rows', v_rows, 'pay', v_pay);
 end $function$
 ;
 revoke all on function public.admin_event_people_export(text, uuid) from public;
