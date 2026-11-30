@@ -97,11 +97,12 @@ async function flush() {
   return { ok: true, sent, failed };
 }
 
-// LINE 登入回呼：取出一次性 state → 用授權碼＋PKCE 換 id_token → 交給 LINE 驗證（含 nonce）→ 綁定 → 導回網站
+// LINE 登入回呼：取出一次性 state → 用授權碼＋PKCE 換 id_token → 交給 LINE 驗證（含 nonce）→ 記下 LINE 身分 → 導回網站由本人完成綁定
 async function loginCallback(url: URL): Promise<Response> {
   const site = await siteUrl();
   const back = (ok: boolean, why: string, ret: Record<string, unknown> = {}) => {
-    const q = new URLSearchParams({ line: ok ? "ok" : why });
+    const q = new URLSearchParams({ line: ok ? "confirm" : why });
+    if (ok && typeof ret.finish === "string") q.set("f", ret.finish);
     if (typeof ret.to === "string" && RETURN_TO.includes(ret.to)) q.set("to", ret.to);
     if (typeof ret.join === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(ret.join)) q.set("join", ret.join);
     return new Response(null, { status: 302, headers: { Location: (site || "/") + (site.includes("?") ? "&" : "?") + q.toString(), "Cache-Control": "no-store" } });
@@ -122,9 +123,11 @@ async function loginCallback(url: URL): Promise<Response> {
     if (!ver.ok) return back(false, "fail", ret);
     const v = await ver.json();
     if (v.aud !== LOGIN_ID || typeof v.sub !== "string") return back(false, "fail", ret);
-    const { data: b, error: bErr } = await sb.rpc("line_bind_person", { p_person: st.person_id, p_user: v.sub });
-    if (bErr || !b?.ok) return back(false, "fail", ret);
-    return back(true, "ok", ret);
+    // 不在這裡直接綁定：記下 LINE 身分與一次性完成碼，由網站上「發起綁定的同一個工讀生登入」完成（防止把別人的 LINE 綁到自己帳號）
+    const finish = randomB64(32);
+    const { data: vr, error: vErr } = await sb.rpc("line_login_verified", { p_state_hash: hex(await sha256(state)), p_user: v.sub, p_finish_hash: hex(await sha256(finish)) });
+    if (vErr || !vr?.ok) return back(false, "fail", ret);
+    return back(true, "ok", { ...ret, finish });
   } catch { return back(false, "fail", ret); }
 }
 

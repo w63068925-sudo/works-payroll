@@ -255,6 +255,7 @@ function viewLogin(message) {
         const keep = document.getElementById('keep').checked;
         saveToken(r.token, keep);
         if (keep) { try { await rpc('payroll_remember', { p_token: r.token }); } catch (e2) {} }
+        if (await lineReturn()) return;
         return state.ticket ? viewCheckin() : state.join ? viewRecruit() : viewList();
       }
       else m.innerHTML = '<div class="msg err">身分證字號或密碼不正確。<div class="dim" style="margin-top:4px">請確認身分證字號沒有打錯；密碼是民國生日 7 碼，例如 0900101（改過密碼的請用新密碼）。連續錯 10 次會暫停 15 分鐘。</div>'
@@ -1018,25 +1019,39 @@ async function viewCheckin(action, ack) {
   });
 }
 
+// LINE 授權回來後的收尾：用目前登入的工讀生完成綁定（不是同一人會被拒絕），顯示結果並回到原畫面；有處理就回傳 true
+async function lineReturn() {
+  let ret = null;
+  try { ret = JSON.parse(sessionStorage.getItem('payroll_line_ret') || 'null'); sessionStorage.removeItem('payroll_line_ret'); } catch (e) {}
+  if (!ret || !state.token) return false;
+  let ok = false, lmsg;
+  if (ret.res === 'confirm' && ret.f) {
+    let r = { ok: false };
+    try { r = await rpc('payroll_line_login_finish', { p_token: state.token, p_finish: ret.f }); } catch (e) {}
+    ok = !!r.ok;
+    lmsg = ok ? 'LINE 綁定完成，之後的通知會傳到你的 LINE。' : ({ mismatch: '這次 LINE 授權不是從你目前登入的帳號開始的，沒有綁定。請在自己的帳號重新按「用 LINE 綁定」。', expired: 'LINE 授權逾時，請再按一次「用 LINE 綁定」。' }[r.error] || 'LINE 綁定沒有成功，請再試一次，或改用驗證碼綁定。');
+  } else lmsg = ({ cancel: '你在 LINE 授權畫面取消了，還沒有綁定。', expired: 'LINE 授權逾時，請再按一次「用 LINE 綁定」。' }[ret.res] || 'LINE 綁定沒有成功，請再試一次，或改用驗證碼綁定。');
+  if (ret.to === 'docs') { viewDocs(lmsg); return true; }
+  if (ret.to === 'profile') { viewProfile(lmsg); return true; }
+  if (ret.to === 'recruit' && state.join) { viewRecruit(lmsg); return true; }
+  await viewList();
+  const h = app.querySelector('h1'); if (h) h.insertAdjacentHTML('beforebegin', '<div class="msg ' + (ok ? 'ok' : 'err') + '">' + esc(lmsg) + '</div>');
+  return true;
+}
+
 (async function boot() {
   // 保持登入的手機：每次打開網站把登入延長到 30 天後
   try { if (state.token && localStorage.getItem('payroll_token_keep') === state.token) rpc('payroll_remember', { p_token: state.token }).catch(() => {}); } catch (e) {}
   const qs = new URLSearchParams(location.search), code = qs.get('k'), join = qs.get('join');
   let codeMsg = null;
-  // 從 LINE 授權頁回來：顯示結果，回到原本的畫面（報名、補資料、上傳證件或首頁）
+  // 從 LINE 授權頁回來：LINE 已驗證身分，要由發起綁定的同一個工讀生登入在這裡完成；完成後回到原本的畫面
   const lineRes = qs.get('line');
   if (lineRes) {
     try { history.replaceState(null, '', location.pathname + (join ? '?join=' + encodeURIComponent(join) : '')); } catch (e) {}
-    const ok = lineRes === 'ok', to = qs.get('to');
-    const lmsg = ok ? 'LINE 綁定完成，之後的通知會傳到你的 LINE。' : ({ cancel: '你在 LINE 授權畫面取消了，還沒有綁定。', expired: 'LINE 授權逾時，請再按一次「用 LINE 綁定」。' }[lineRes] || 'LINE 綁定沒有成功，請再試一次，或改用驗證碼綁定。');
     if (join) saveJoin(join);
-    if (!state.token) return viewLogin(ok ? 'LINE 綁定完成，請登入。' : lmsg);
-    if (to === 'docs') return viewDocs(lmsg);
-    if (to === 'profile') return viewProfile(lmsg);
-    if (to === 'recruit' && state.join) return viewRecruit(lmsg);
-    await viewList();
-    const h = app.querySelector('h1'); if (h) h.insertAdjacentHTML('beforebegin', '<div class="msg ' + (ok ? 'ok' : 'err') + '">' + esc(lmsg) + '</div>');
-    return;
+    try { sessionStorage.setItem('payroll_line_ret', JSON.stringify({ res: lineRes, f: qs.get('f') || '', to: qs.get('to') || '' })); } catch (e) {}
+    if (!state.token) return viewLogin(lineRes === 'confirm' ? '請登入，登入後就會完成 LINE 綁定。' : '請登入。');
+    if (await lineReturn()) return;
   }
   // 報名碼留在網址：從 LINE 轉開 Safari、重新整理、轉傳連結都還帶得到（報名碼本來就公開貼在群組）
   if (join) saveJoin(join);

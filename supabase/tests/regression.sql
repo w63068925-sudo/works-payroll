@@ -987,7 +987,7 @@ begin
     if public.line_login_start(t49, 'nothex', repeat('v', 50), repeat('n', 20), '{}')->>'error' is distinct from 'bad_request' then fails := fails || ' [49b bad]'; end if;
     if (public.line_login_start(t49, h49, repeat('v', 50), repeat('n', 20), '{"to":"docs"}')->>'ok')::boolean is not true then fails := fails || ' [49c start]'; end if;
     r49 := public.line_login_take(h49);
-    if (r49->>'person_id')::uuid is distinct from p49 or r49->>'verifier' <> repeat('v', 50) or r49->'return_to'->>'to' <> 'docs' then fails := fails || ' [49d take]'; end if;
+    if r49 ? 'person_id' or r49->>'verifier' <> repeat('v', 50) or r49->'return_to'->>'to' <> 'docs' then fails := fails || ' [49d take]'; end if;
     if public.line_login_take(h49)->>'error' is distinct from 'expired' then fails := fails || ' [49e one-time]'; end if;
     for i49 in 1..5 loop perform public.line_login_start(t49, encode(extensions.digest('s' || i49, 'sha256'), 'hex'), repeat('v', 50), repeat('n', 20), '{}'); end loop;
     if public.line_login_start(t49, encode(extensions.digest('s6', 'sha256'), 'hex'), repeat('v', 50), repeat('n', 20), '{}')->>'error' is distinct from 'too_many' then fails := fails || ' [49f limit]'; end if;
@@ -1005,5 +1005,26 @@ begin
     update public.app_settings set value = v_b49 where key = 'line_basic_id';
   end;
 
-  if fails = '' then raise exception 'PASS 全部 49 組測試通過'; else raise exception 'FAIL%', fails; end if;
+  -- 50：LINE 登入回呼不直接綁定：驗證後記下 LINE 身分與完成碼，只有發起綁定的同一個工讀生登入才能完成（防登入 CSRF）
+  declare p50 uuid; q50 uuid; t50 text := encode(extensions.gen_random_bytes(16), 'hex'); tq50 text := encode(extensions.gen_random_bytes(16), 'hex'); h50 text := encode(extensions.digest('state50', 'sha256'), 'hex');
+    f50 text := repeat('F', 43); fh50 text := encode(extensions.digest(repeat('F', 43), 'sha256'), 'hex'); u50 text := 'U' || repeat('b', 32); r50 jsonb;
+  begin
+    insert into public.people(national_id, name, birth_date, profile_source) values ('Z999990501', '測試五十', '2000-01-01', 'test') returning id into p50;
+    insert into public.people(national_id, name, birth_date, profile_source) values ('Z999990502', '測試五十乙', '2000-01-01', 'test') returning id into q50;
+    insert into public.sessions(token_hash, person_id, expires_at) values (encode(extensions.digest(t50, 'sha256'), 'hex'), p50, now() + interval '1 hour'), (encode(extensions.digest(tq50, 'sha256'), 'hex'), q50, now() + interval '1 hour');
+    perform public.line_login_start(t50, h50, repeat('v', 50), repeat('n', 20), '{}');
+    if public.line_login_take(h50) ? 'person_id' then fails := fails || ' [50a no person in take]'; end if;
+    if public.line_login_take(h50)->>'error' is distinct from 'expired' then fails := fails || ' [50b take once]'; end if;
+    if (public.line_login_verified(h50, u50, fh50)->>'ok')::boolean is not true then fails := fails || ' [50c verified]'; end if;
+    if public.line_login_verified(h50, u50, fh50)->>'error' is distinct from 'expired' then fails := fails || ' [50d verified once]'; end if;
+    if public.payroll_line_login_finish(tq50, f50)->>'error' is distinct from 'mismatch' then fails := fails || ' [50e mismatch]'; end if;
+    if (select line_user_id from public.people where id = q50) is not null then fails := fails || ' [50f other bound]'; end if;
+    if public.payroll_line_login_finish('bad', f50)->>'error' is distinct from 'session' then fails := fails || ' [50g session]'; end if;
+    r50 := public.payroll_line_login_finish(t50, f50);
+    if (r50->>'ok')::boolean is not true or (select line_user_id from public.people where id = p50) <> u50 then fails := fails || ' [50h finish]'; end if;
+    if public.payroll_line_login_finish(t50, f50)->>'error' is distinct from 'expired' then fails := fails || ' [50i finish once]'; end if;
+    if has_function_privilege('anon', 'public.line_login_verified(text,text,text)', 'execute') or not has_function_privilege('anon', 'public.payroll_line_login_finish(text,text)', 'execute') then fails := fails || ' [50j grants]'; end if;
+  end;
+
+  if fails = '' then raise exception 'PASS 全部 50 組測試通過'; else raise exception 'FAIL%', fails; end if;
 end $$;

@@ -4548,6 +4548,7 @@ begin
   if coalesce(p_state_hash, '') !~ '^[0-9a-f]{64}$' or length(coalesce(p_verifier, '')) not between 43 and 128 or length(coalesce(p_nonce, '')) not between 16 and 128 then
     return jsonb_build_object('ok', false, 'error', 'bad_request');
   end if;
+  perform pg_advisory_xact_lock(hashtext('line_login:' || v_pid::text));
   delete from public.line_login_states where expires_at < now();
   if (select count(*) from public.line_login_states where person_id = v_pid) >= 5 then return jsonb_build_object('ok', false, 'error', 'too_many'); end if;
   insert into public.line_login_states(state_hash, person_id, code_verifier, nonce, return_to, expires_at)
@@ -4555,14 +4556,46 @@ begin
   return jsonb_build_object('ok', true);
 end $function$;
 
+-- 回呼取用 state：只能取一次（標記已用，不刪，等驗證完記下 LINE 身分）
 create or replace function public.line_login_take(p_state_hash text) returns jsonb
  language plpgsql security definer set search_path to ''
 as $function$
 declare s public.line_login_states;
 begin
-  delete from public.line_login_states where state_hash = coalesce(p_state_hash, '') returning * into s;
-  if s.state_hash is null or s.expires_at < now() then return jsonb_build_object('ok', false, 'error', 'expired'); end if;
-  return jsonb_build_object('ok', true, 'person_id', s.person_id, 'verifier', s.code_verifier, 'nonce', s.nonce, 'return_to', s.return_to);
+  update public.line_login_states set used_at = now() where state_hash = coalesce(p_state_hash, '') and used_at is null and expires_at > now() returning * into s;
+  if s.state_hash is null then return jsonb_build_object('ok', false, 'error', 'expired'); end if;
+  return jsonb_build_object('ok', true, 'verifier', s.code_verifier, 'nonce', s.nonce, 'return_to', s.return_to);
+end $function$;
+
+-- LINE 驗證通過：記下 LINE 身分與完成碼雜湊（10 分鐘內要在網站完成）
+create or replace function public.line_login_verified(p_state_hash text, p_user text, p_finish_hash text) returns jsonb
+ language plpgsql security definer set search_path to ''
+as $function$
+begin
+  if coalesce(p_user, '') !~ '^U[0-9a-f]{32}$' or coalesce(p_finish_hash, '') !~ '^[0-9a-f]{64}$' then return jsonb_build_object('ok', false, 'error', 'bad_request'); end if;
+  update public.line_login_states set line_user = p_user, finish_hash = p_finish_hash, expires_at = now() + interval '10 minutes'
+  where state_hash = coalesce(p_state_hash, '') and used_at is not null and line_user is null;
+  if not found then return jsonb_build_object('ok', false, 'error', 'expired'); end if;
+  return jsonb_build_object('ok', true);
+end $function$;
+
+-- 網站完成綁定：必須是發起綁定的同一個工讀生登入，才綁定
+create or replace function public.payroll_line_login_finish(p_token text, p_finish text) returns jsonb
+ language plpgsql security definer set search_path to ''
+as $function$
+declare v_pid uuid := public.payroll_session_person(p_token); s public.line_login_states; r jsonb;
+begin
+  if v_pid is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
+  if coalesce(p_finish, '') !~ '^[A-Za-z0-9_-]{32,64}$' then return jsonb_build_object('ok', false, 'error', 'expired'); end if;
+  select * into s from public.line_login_states where finish_hash = encode(extensions.digest(p_finish, 'sha256'), 'hex') and line_user is not null and expires_at > now() for update;
+  if s.state_hash is null then return jsonb_build_object('ok', false, 'error', 'expired'); end if;
+  if s.person_id <> v_pid then
+    insert into public.audit_log(actor, action, table_name, row_id, detail) values (v_pid::text, 'line_login_mismatch', 'people', s.person_id, null);
+    return jsonb_build_object('ok', false, 'error', 'mismatch');
+  end if;
+  delete from public.line_login_states where state_hash = s.state_hash;
+  r := public.line_bind_person(v_pid, s.line_user);
+  return r;
 end $function$;
 
 create or replace function public.line_bind_person(p_person uuid, p_user text) returns jsonb
@@ -4585,3 +4618,7 @@ revoke all on function public.line_bind_person(uuid, text) from public, anon, au
 grant execute on function public.line_login_start(text, text, text, text, jsonb) to service_role;
 grant execute on function public.line_login_take(text) to service_role;
 grant execute on function public.line_bind_person(uuid, text) to service_role;
+revoke all on function public.line_login_verified(text, text, text) from public, anon, authenticated;
+grant execute on function public.line_login_verified(text, text, text) to service_role;
+revoke all on function public.payroll_line_login_finish(text, text) from public;
+grant execute on function public.payroll_line_login_finish(text, text) to anon, authenticated, service_role;
