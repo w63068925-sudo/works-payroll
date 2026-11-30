@@ -1658,6 +1658,10 @@ begin
   if jsonb_array_length(public.person_missing_docs(v_pid, e.pay_method = 'transfer')) > 0 then
     return jsonb_build_object('ok', false, 'error', 'missing_docs', 'missing', public.person_missing_docs(v_pid, e.pay_method = 'transfer'));
   end if;
+  if e.pay_method = 'transfer' and not exists (select 1 from public.people pp where pp.id = v_pid
+      and coalesce(pp.bank_code, '') ~ '^\d{3}$' and coalesce(pp.bank_account, '') ~ '^\d{6,16}$') then
+    return jsonb_build_object('ok', false, 'error', 'missing_bank');
+  end if;
   if coalesce((p_data->>'nda')::boolean, false) is not true then return jsonb_build_object('ok', false, 'error', 'need_nda'); end if;
   if v_ids is not null and cardinality(v_ids) > 0 then
     v_ctext := public.payroll_contract_text_for(e.id, v_pid, v_ids);
@@ -2060,7 +2064,7 @@ begin
               join public.events e2 on e2.id = o2.event_id and e2.archived_at is null
               where a1.event_id = p_event and a1.person_id = pr.id) y) x
   where x.detail is not null;
-  if pr.bank_account is null and coalesce(v_existing.pay_method, 'transfer') <> 'cash' then
+  if pr.bank_account is null and (select s.pay_method from public.payslips s where s.id = v_id) <> 'cash' then
     insert into public.data_issues(event_id, payslip_id, person_id, severity, code, detail, resolved) values (p_event, v_id, pr.id, 'warn', 'no_bank_account', '沒有匯款帳號', 'no_bank_account|沒有匯款帳號' = any(v_done));
   end if;
   if v_pay is null then
@@ -2648,7 +2652,7 @@ begin
     update public.people set email = sv.email where id = v_id;
     update public.signup_verifications set used_at = now() where id = sv.id;
   end if;
-  insert into public.data_issues(event_id, person_id, severity, code, detail) values (e.id, v_id, 'warn', 'new_registration', case when sv.id is not null then '新人自行建檔（Email 已驗證），請核對身分證與存摺影本' else '新登錄人員，請核對身分證與存摺影本' end);
+  insert into public.data_issues(event_id, person_id, severity, code, detail) values (e.id, v_id, 'warn', 'new_registration', case when sv.id is not null then '新人自行建檔（Email 已驗證），請核對身分證與存摺影本' when e.pay_method = 'cash' then '新登錄人員（現金發薪活動，未提供匯款帳戶），請核對身分證影本' else '新登錄人員，請核對身分證與存摺影本' end);
   if v_age < 18 then
     insert into public.data_issues(event_id, person_id, severity, code, detail)
     values (e.id, v_id, 'error', 'minor', format('未滿 18 歲（%s 歲），須備置法定代理人同意書及年齡證明文件（勞基法第46條）%s', v_age, case when v_age < 16 then '；未滿 16 歲為童工，工時與工作內容另有限制（第44、47、48條）' else '' end));
@@ -2766,6 +2770,7 @@ AS $function$
   select public.person_missing_docs(p_person, public.person_needs_bank(p_person));
 $function$
 ;
+revoke all on function public.person_missing_docs(uuid) from public, anon, authenticated;
 
 CREATE OR REPLACE FUNCTION public.payroll_contact()
  RETURNS text

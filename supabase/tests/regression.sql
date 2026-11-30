@@ -10,8 +10,9 @@ declare
   p3 uuid; tok3 text := encode(extensions.gen_random_bytes(16), 'hex'); sl uuid; base jsonb;
   fails text := '';
 begin
-  -- 測試用：報名時一併同意保密條款與當下的勞動契約（第 40 組另外測不同意的情況）
+  -- 測試用：報名時一併同意保密條款與當下的勞動契約（第 40 組另外測不同意的情況）；沒有匯款帳戶的測試人員先補一組（轉帳活動報名需要，第 54 組另外測）
   create function pg_temp.tapply(t text, j text, d jsonb) returns jsonb language sql as $f$
+    update public.people set bank_code = '822', bank_account = '123456789012' where id = public.payroll_session_person(t) and bank_account is null;
     select public.payroll_apply(t, j, d || jsonb_build_object('nda', true, 'contract_hash', public.payroll_contract_preview(t, j, d)->>'hash')) $f$;
   -- 測試以預設報名方式（自選、不須綁 LINE）進行，不受正式設定影響（整段會回滾）
   update public.app_settings set value = 'pick' where key = 'recruit_mode';
@@ -715,6 +716,7 @@ begin
     insert into public.shifts(event_id, work_date, start_time, end_time, role, headcount) values (e40, dd, '09:00', '12:00', '進場', 2) returning id into k1;
     insert into public.shifts(event_id, work_date, start_time, end_time, role, headcount) values (e40, dd, '13:00', '17:00', '撤場', 2) returning id into k2;
     insert into public.people(national_id, name, birth_date, profile_source) values ('Z999990400', '測試四十', '2000-01-01', 'test') returning id into p40;
+    update public.people set bank_code = '822', bank_account = '123456789012' where id = p40;
     insert into public.people_documents(person_id, kind, path) select p40, k, p40 || '/' || k || '-x.jpg' from unnest(array['id_front','id_back','bankbook']) k;
     insert into public.sessions(token_hash, person_id, expires_at) values (encode(extensions.digest(t40, 'sha256'), 'hex'), p40, now() + interval '1 hour');
     if public.payroll_contract_preview('bad', 'regress-join-40', '{}')->>'error' is distinct from 'session' then fails := fails || ' [40a preview session]'; end if;
@@ -1095,7 +1097,24 @@ begin
     if (select pay_method from public.events where id = e54) <> 'cash' then fails := fails || ' [54i sup cannot change]'; end if;
     perform public.admin_update_event(atok, e54, jsonb_build_object('pay_method', 'transfer'));
     if (select pay_method from public.events where id = e54) <> 'transfer' then fails := fails || ' [54j admin change]'; end if;
-    if has_function_privilege('anon', 'public.person_needs_bank(uuid)', 'execute') or has_function_privilege('anon', 'public.payroll_clean_profile(jsonb,text,boolean)', 'execute') then fails := fails || ' [54k grants]'; end if;
+    if has_function_privilege('anon', 'public.person_needs_bank(uuid)', 'execute') or has_function_privilege('anon', 'public.payroll_clean_profile(jsonb,text,boolean)', 'execute')
+       or has_function_privilege('anon', 'public.person_missing_docs(uuid)', 'execute') or has_function_privilege('anon', 'public.person_missing_docs(uuid,boolean)', 'execute') then fails := fails || ' [54k grants]'; end if;
+    -- 只參加現金活動、沒有匯款帳戶的人：報名轉帳活動要先填帳戶；報名現金活動不用
+    declare t54 text := encode(extensions.gen_random_bytes(16), 'hex'); et54 uuid; ec54 uuid; d54 date := v_today + 41;
+    begin
+      insert into public.people_documents(person_id, kind, path) values (p54, 'bankbook', p54 || '/bankbook-1.jpg');
+      insert into public.sessions(token_hash, person_id, expires_at) values (encode(extensions.digest(t54, 'sha256'), 'hex'), p54, now() + interval '1 hour');
+      insert into public.events(employer_id, name, start_date, end_date, recruiting, signup_code, pay_method) values (emp, '回歸54轉帳', d54, d54, true, 'regress-join-54t', 'transfer') returning id into et54;
+      insert into public.events(employer_id, name, start_date, end_date, recruiting, signup_code, pay_method) values (emp, '回歸54現金報名', d54, d54, true, 'regress-join-54c', 'cash') returning id into ec54;
+      if public.payroll_apply(t54, 'regress-join-54t', '{"nda": true}'::jsonb)->>'error' is distinct from 'missing_bank' then fails := fails || ' [54l transfer needs bank]'; end if;
+      if public.payroll_apply(t54, 'regress-join-54c', '{"nda": true}'::jsonb)->>'error' = 'missing_bank' then fails := fails || ' [54m cash no bank]'; end if;
+    end;
+    -- 現金活動重算薪資單：沒有匯款帳戶不留「沒有匯款帳號」警告
+    insert into public.attendance(person_id, event_id, work_date, clock_in, clock_out, source) values (p54, e54, v_today + 40, (v_today + 40) + time '10:00', (v_today + 40) + time '14:00', 'manual');
+    update public.events set pay_method = 'cash', default_hourly_rate = 200 where id = e54;
+    update public.payslips set status = 'void' where person_id = p54 and event_id = e54;
+    perform public.payslip_regenerate(e54, p54);
+    if exists (select 1 from public.data_issues where person_id = p54 and event_id = e54 and code = 'no_bank_account' and not resolved) then fails := fails || ' [54n cash no bank warning]'; end if;
   end;
 
   if fails = '' then raise exception 'PASS 全部 54 組測試通過'; else raise exception 'FAIL%', fails; end if;
