@@ -275,8 +275,8 @@ const NAV = [['today', '今日現場'], ['events', '活動'], ['import', 'AI 匯
 const PERM_OF = { today: 'today', events: 'events', import: 'import', calendar: 'calendar', people: 'people', doc: 'people', roster: 'roster', payouts: 'payouts', settings: 'settings' };
 const PERM_NAME = { today: '今日現場（看打卡名單、出示簽到 QR 碼）', events: '活動（招募、班次、出勤）', event_pay: '活動的核對、發布、發薪（看得到薪資金額）', calendar: '班表', people: '人員（個資、證件、下載人員資料）', import: 'AI 匯入', roster: '加保名冊', payouts: '薪資發放', settings: '設定（公司資料、報名方式、LINE、假日、最低工資）' };
 const can = p => { const pp = (S.ov && S.ov.perms) || []; return pp.includes('admin') || pp.includes(p) || (p === 'today' && pp.includes('events')); };
-// 今天在活動期間內；或昨天的跨夜班還沒下班（overnight_live，由後端依班次判斷）
-function activeEvents() { const t = today(); return (S.ov ? S.ov.events : []).filter(e => e.start_date && ((e.start_date <= t && (e.end_date || e.start_date) >= t) || e.overnight_live)); }
+// 今天在活動期間內；或昨天／今天的班次下班後 6 小時內（shift_window，含跨夜班，由後端依班次判斷）
+function activeEvents() { const t = today(); return (S.ov ? S.ov.events : []).filter(e => e.start_date && ((e.start_date <= t && (e.end_date || e.start_date) >= t) || e.shift_window)); }
 function addDays(s, n) { const x = new Date(s + 'T00:00:00Z'); x.setUTCDate(x.getUTCDate() + n); return x.toISOString().slice(0, 10); }
 function shell(section, html) {
   document.body.classList.remove('indetail');
@@ -1211,7 +1211,8 @@ async function viewToday(pick) {
   }
   const e = evs.find(x => x.id === pick) || evs[0];
   const [att, st] = await Promise.all([rpc('admin_attendance', { p_event: e.id }), rpc('admin_event_staff', { p_event: e.id })]);
-  const t = today(), rows = att.rows.filter(r => r.work_date === t || (r.clock_in && !r.clock_out));
+  // 活動已在昨天結束、還在下班後保留期內：顯示昨天的出勤，讓現場看得到誰已簽退
+  const t = today(), past = (e.end_date || e.start_date) < t, rows = att.rows.filter(r => r.work_date === t || (past && r.work_date === addDays(t, -1)) || (r.clock_in && !r.clock_out));
   const working = rows.filter(r => r.clock_in && !r.clock_out), done = rows.filter(r => r.clock_out);
   const seen = new Set(rows.map(r => r.person_id));
   const notYet = st.has_shifts ? st.staff.filter(p => p.today_shift && !seen.has(p.person_id)) : st.staff.filter(p => !seen.has(p.person_id) && (!p.staff || p.staff.relation !== 'contract'));

@@ -596,8 +596,7 @@ begin
     'events', coalesce((select jsonb_agg(x order by (x->>'start_date') desc nulls last) from (
       select jsonb_build_object('id', e.id, 'name', e.name, 'start_date', e.start_date, 'end_date', e.end_date,
         'pay_date', e.pay_date, 'pay_within_days', e.pay_within_days, 'closed_at', e.closed_at, 'archived_at', e.archived_at, 'recruiting', e.recruiting,
-        'overnight_live', exists (select 1 from public.shifts z where z.event_id = e.id and z.work_date = (now() at time zone 'Asia/Taipei')::date - 1
-          and z.end_time <= z.start_time and z.work_date + z.end_time + interval '1 day' > now() at time zone 'Asia/Taipei'),
+        'shift_window', public.event_live_window(e.id),
         'total', count(s.id), 'draft', count(s.id) filter (where s.status = 'draft'),
         'published', count(s.id) filter (where s.status = 'published'), 'void', count(s.id) filter (where s.status = 'void'),
         'net_sum', coalesce(sum(s.net) filter (where s.status <> 'void'), 0),
@@ -4420,14 +4419,24 @@ as $function$
 $function$
 ;
 
+create or replace function public.event_live_window(p_event uuid) returns boolean
+ language sql stable security definer set search_path to ''
+as $function$
+  -- 今日現場保留期：昨天或今天的班次（含跨夜班），下班後 6 小時內仍算在今日現場
+  select exists (select 1 from public.shifts s, (select now() at time zone 'Asia/Taipei' n) t
+    where s.event_id = p_event and s.work_date between t.n::date - 1 and t.n::date
+      and s.work_date + s.end_time + case when s.end_time <= s.start_time then interval '1 day' else interval '0' end > t.n - interval '6 hours')
+$function$;
+revoke all on function public.event_live_window(uuid) from public, anon, authenticated;
+
 create or replace function public.admin_event_scope_ok(p_token text, p_event uuid) returns boolean
  language sql stable security definer set search_path to ''
 as $function$
-  -- 有活動權限可看任何活動；只有今日現場權限的，只能看今天進行中的活動，或昨天開始、還沒結束的跨夜班
+  -- 有活動權限可看任何活動；只有今日現場權限的，只能看今天進行中的活動，或昨天／今天的班次下班後 6 小時內（含跨夜班）
   select public.admin_has_perm(p_token, 'events') or exists (
     select 1 from public.events e, (select (now() at time zone 'Asia/Taipei')::date d, now() at time zone 'Asia/Taipei' n) t
     where e.id = p_event and (t.d between e.start_date and coalesce(e.end_date, e.start_date)
-      or exists (select 1 from public.shifts s where s.event_id = e.id and s.work_date = t.d - 1 and s.end_time <= s.start_time and s.work_date + s.end_time + interval '1 day' > t.n)))
+      or public.event_live_window(e.id)))
 $function$;
 ;
 
