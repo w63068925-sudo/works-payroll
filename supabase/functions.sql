@@ -20,7 +20,7 @@ AS $function$
 declare v_actor text := public.admin_actor(p_token, 'events'); v_pid uuid; v_id uuid;
 begin
   if v_actor is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
-  select id into v_pid from public.people where national_id = upper(btrim(coalesce(p_national_id,'')));
+  select id into v_pid from public.people where national_id = upper(btrim(coalesce(p_national_id,''))) or id::text = lower(btrim(coalesce(p_national_id,'')));
   if v_pid is null then return jsonb_build_object('ok', false, 'error', 'no_person'); end if;
   if p_date is null then return jsonb_build_object('ok', false, 'error', 'bad_value'); end if;
   if exists (select 1 from public.attendance where person_id = v_pid and event_id = p_event and work_date = p_date) then
@@ -80,7 +80,7 @@ begin
 end $function$
 ;
 
-CREATE OR REPLACE FUNCTION public.admin_attendance(p_token text, p_event uuid)
+CREATE OR REPLACE FUNCTION public.admin_attendance_core(p_token text, p_event uuid)
  RETURNS jsonb
  LANGUAGE plpgsql
  STABLE SECURITY DEFINER
@@ -110,7 +110,7 @@ begin
 end $function$
 ;
 
-CREATE OR REPLACE FUNCTION public.admin_calendar(p_token text, p_from date, p_to date)
+CREATE OR REPLACE FUNCTION public.admin_calendar_core(p_token text, p_from date, p_to date)
  RETURNS jsonb
  LANGUAGE plpgsql
  STABLE SECURITY DEFINER
@@ -160,6 +160,7 @@ AS $function$
 declare v_actor text := public.admin_actor(p_token, 'today|events'); v_code text;
 begin
   if v_actor is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
+  if not public.admin_event_scope_ok(p_token, p_event) then return jsonb_build_object('ok', false, 'error', 'not_today'); end if;
   v_code := public.checkin_make_code(p_event, floor(extract(epoch from now()) / 60)::bigint);
   if v_code is null then return jsonb_build_object('ok', false, 'error', 'not_found'); end if;
   return jsonb_build_object('ok', true, 'code', v_code, 'refresh_in', 60 - floor(extract(epoch from now()))::bigint % 60);
@@ -172,7 +173,7 @@ CREATE OR REPLACE FUNCTION public.admin_contract(p_token text, p_app uuid)
  STABLE SECURITY DEFINER
  SET search_path TO ''
 AS $function$
-declare v_actor text := public.admin_actor(p_token, 'events'); a public.applications;
+declare v_actor text := public.admin_actor(p_token, 'event_pay'); a public.applications;
 begin
   if v_actor is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
   select * into a from public.applications where id = p_app;
@@ -209,6 +210,7 @@ AS $function$
 declare v_actor text := public.admin_actor(p_token, 'events'); v_id uuid; v_s date; v_e date; v_pay date; v_days int;
 begin
   if v_actor is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
+  if not public.admin_has_perm(p_token, 'event_pay') then p_patch := p_patch - 'pay_date' - 'pay_within_days'; end if;
   if length(btrim(coalesce(p_patch->>'name',''))) < 2 then return jsonb_build_object('ok', false, 'error', 'bad_name'); end if;
   begin
     v_s := (p_patch->>'start_date')::date; v_e := coalesce(nullif(p_patch->>'end_date','')::date, v_s);
@@ -498,7 +500,7 @@ CREATE OR REPLACE FUNCTION public.admin_log_export(p_token text, p_kind text, p_
  SECURITY DEFINER
  SET search_path TO ''
 AS $function$
-declare v_actor text := public.admin_actor(p_token, 'any');
+declare v_actor text := public.admin_actor(p_token, case p_kind when 'insurance_roster' then 'roster' when 'accepted_list' then 'events' when 'event_step' then 'event_pay' when 'missing_docs' then 'people|event_pay' else 'admin' end);
 begin
   if v_actor is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
   if p_kind is null or p_kind not in ('insurance_roster', 'accepted_list', 'event_step', 'missing_docs') then return jsonb_build_object('ok', false, 'error', 'bad_kind'); end if;
@@ -719,7 +721,7 @@ begin
 end $function$
 ;
 
-CREATE OR REPLACE FUNCTION public.admin_recruit(p_token text, p_event uuid)
+CREATE OR REPLACE FUNCTION public.admin_recruit_core(p_token text, p_event uuid)
  RETURNS jsonb
  LANGUAGE plpgsql
  STABLE SECURITY DEFINER
@@ -930,6 +932,8 @@ begin
   if v_from is null or v_start is null or v_end is null or v_to < v_from or v_to > v_from + 60 or v_start = v_end or v_head < 1 or v_head > 500 or v_rate < 0 then
     return jsonb_build_object('ok', false, 'error', 'bad_value');
   end if;
+  -- 班次時薪屬薪資設定：沒有 event_pay 權限時，既有班次維持原時薪，新班次用活動預設
+  if not public.admin_has_perm(p_token, 'event_pay') then v_rate := (select rate from public.shifts where id = p_shift and event_id = p_event); end if;
   -- 班次要落在活動日期內，否則之後存活動設定會被日期檢查擋下
   if exists (select 1 from public.events where id = p_event and (v_from < start_date or v_to > coalesce(end_date, start_date))) then
     return (select jsonb_build_object('ok', false, 'error', 'outside_event', 'start_date', start_date, 'end_date', coalesce(end_date, start_date)) from public.events where id = p_event);
@@ -1145,6 +1149,10 @@ declare v_actor text := public.admin_actor(p_token, 'events'); v_n int := 0; e p
   v_name text; v_start date; v_end date; v_out int;
 begin
   if v_actor is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
+  -- 時薪、投保薪資、發薪日屬薪資設定，沒有 event_pay 權限就不改（其餘欄位照存）
+  if not public.admin_has_perm(p_token, 'event_pay') then
+    p_patch := p_patch - 'default_hourly_rate' - 'insured_salary' - 'pay_date' - 'pay_within_days' - 'apply_to_payslips'; v_apply := false;
+  end if;
   select * into e from public.events where id = p_id for update;
   if e.id is null then return jsonb_build_object('ok', false, 'error', 'not_found'); end if;
   -- 活動名稱與日期（可不帶，沒帶就維持原值）
@@ -1465,7 +1473,7 @@ begin
     '【沃克思】提醒你明天 ' || to_char(v_tomorrow, 'MM/DD') || '（' || (array['日','一','二','三','四','五','六'])[extract(dow from v_tomorrow)::int + 1] || '）有「' || e.name || '」的班：' || E'\n'
       || string_agg(to_char(s.start_time, 'HH24:MI') || '–' || to_char(s.end_time, 'HH24:MI') || coalesce('　' || s.role, ''), E'\n' order by s.start_time) || E'\n'
       || coalesce('地點：' || e.location || E'\n', '')
-      || '到場請用手機掃現場 QR 碼簽到，下班記得簽退。如果不能出勤，請盡快告訴活動負責人。',
+      || '到場請用手機掃現場 QR 碼簽到，下班記得簽退。',
     'reminder:' || a.person_id || ':' || e.id || ':' || v_tomorrow
   from public.application_shifts x join public.applications a on a.id = x.application_id join public.shifts s on s.id = x.shift_id join public.events e on e.id = a.event_id
   where x.status = 'accepted' and a.status = 'active' and s.work_date = v_tomorrow
@@ -3191,6 +3199,7 @@ AS $function$
 declare v_actor text := public.admin_actor(p_token, 'today|events'); e public.events; v_tok text; v_exp timestamptz; s public.checkin_shares;
 begin
   if v_actor is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
+  if not public.admin_event_scope_ok(p_token, p_event) then return jsonb_build_object('ok', false, 'error', 'not_today'); end if;
   select * into e from public.events where id = p_event for update;
   if e.id is null then return jsonb_build_object('ok', false, 'error', 'not_found'); end if;
   if p_action = 'status' then
@@ -4091,6 +4100,7 @@ CREATE OR REPLACE FUNCTION public.admin_checkin_roster(p_token text, p_event uui
 AS $function$
 begin
   if public.admin_actor(p_token, 'today|events') is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
+  if not public.admin_event_scope_ok(p_token, p_event) then return jsonb_build_object('ok', false, 'error', 'not_today'); end if;
   return jsonb_build_object('ok', true, 'rows', public.checkin_roster(p_event));
 end $function$
 ;
@@ -4171,49 +4181,46 @@ AS $function$
 $function$
 ;
 
-CREATE OR REPLACE FUNCTION public.admin_overview(p_token text)
- RETURNS jsonb
- LANGUAGE plpgsql
- STABLE SECURITY DEFINER
- SET search_path TO ''
-AS $function$
+create or replace function public.admin_overview(p_token text) returns jsonb
+ language plpgsql stable security definer set search_path to ''
+as $function$
 declare r jsonb := public.admin_overview_core(p_token); pp text[] := public.admin_perms(p_token);
 begin
   if not coalesce((r->>'ok')::boolean, false) then return r; end if;
-  if not ('event_pay' = any(pp) or 'payouts' = any(pp)) then
+  if not ('event_pay' = any(pp) or 'payouts' = any(pp) or 'admin' = any(pp)) then
     r := jsonb_set(r, '{events}', coalesce((select jsonb_agg(ev - 'net_sum' - 'cash_pending' - 'draft' - 'published' - 'void' - 'total') from jsonb_array_elements(r->'events') ev), '[]'::jsonb));
+  end if;
+  -- 公司統編、聯絡窗口只給有設定權限的
+  if not ('settings' = any(pp) or 'admin' = any(pp)) and jsonb_typeof(r->'employer') = 'object' then
+    r := jsonb_set(r, '{employer}', jsonb_build_object('id', r->'employer'->'id', 'name', r->'employer'->'name', 'legal_name', r->'employer'->'legal_name'));
   end if;
   return r || jsonb_build_object('perms', to_jsonb(pp));
 end $function$
 ;
 
-CREATE OR REPLACE FUNCTION public.admin_event(p_token text, p_event uuid)
- RETURNS jsonb
- LANGUAGE plpgsql
- STABLE SECURITY DEFINER
- SET search_path TO ''
-AS $function$
+create or replace function public.admin_event(p_token text, p_event uuid) returns jsonb
+ language plpgsql stable security definer set search_path to ''
+as $function$
 declare r jsonb := public.admin_event_core(p_token, p_event);
 begin
-  if coalesce((r->>'ok')::boolean, false) and not ('event_pay' = any(public.admin_perms(p_token))) then
+  if coalesce((r->>'ok')::boolean, false) and not public.admin_has_perm(p_token, 'event_pay') then
     r := r || jsonb_build_object('payslips', '[]'::jsonb, 'issues', '[]'::jsonb, 'event_issues', '[]'::jsonb, 'pay_hidden', true);
   end if;
-  return r;
+  return public.admin_redact(p_token, r);
 end $function$
 ;
 
-CREATE OR REPLACE FUNCTION public.admin_event_staff(p_token text, p_event uuid)
- RETURNS jsonb
- LANGUAGE plpgsql
- STABLE SECURITY DEFINER
- SET search_path TO ''
-AS $function$
-declare r jsonb := public.admin_event_staff_core(p_token, p_event);
+create or replace function public.admin_event_staff(p_token text, p_event uuid) returns jsonb
+ language plpgsql stable security definer set search_path to ''
+as $function$
+declare r jsonb;
 begin
-  if coalesce((r->>'ok')::boolean, false) and not ('event_pay' = any(public.admin_perms(p_token))) and jsonb_typeof(r->'staff') = 'array' then
+  if not public.admin_event_scope_ok(p_token, p_event) then return jsonb_build_object('ok', false, 'error', 'not_today'); end if;
+  r := public.admin_event_staff_core(p_token, p_event);
+  if coalesce((r->>'ok')::boolean, false) and not public.admin_has_perm(p_token, 'event_pay') and jsonb_typeof(r->'staff') = 'array' then
     r := jsonb_set(r, '{staff}', coalesce((select jsonb_agg(x - 'slip' - 'staff' - 'rate' - 'pay_type') from jsonb_array_elements(r->'staff') x), '[]'::jsonb));
   end if;
-  return r;
+  return public.admin_redact(p_token, r);
 end $function$
 ;
 
@@ -4313,3 +4320,91 @@ revoke all on function public.admin_set_admin_role(text, text, uuid) from public
 grant execute on function public.admin_roles_list(text) to anon, authenticated, service_role;
 grant execute on function public.admin_save_role(text, jsonb) to anon, authenticated, service_role;
 grant execute on function public.admin_set_admin_role(text, text, uuid) to anon, authenticated, service_role;
+
+-- 權限審查修正（2026-11-30）：活動權限不含薪資與個資、今日現場只限當天活動、薪資欄位要 event_pay
+create or replace function public.admin_has_perm(p_token text, p_perm text) returns boolean
+ language sql stable security definer set search_path to ''
+as $function$
+  select coalesce(public.admin_perms(p_token) && array['admin', p_perm], false)
+$function$
+;
+
+create or replace function public.admin_event_scope_ok(p_token text, p_event uuid) returns boolean
+ language sql stable security definer set search_path to ''
+as $function$
+  -- 有活動權限可看任何活動；只有今日現場權限的，只能看今天（含前一天開始的跨夜班）進行中的活動
+  select public.admin_has_perm(p_token, 'events') or exists (
+    select 1 from public.events e, (select (now() at time zone 'Asia/Taipei')::date d) t
+    where e.id = p_event and t.d between e.start_date and coalesce(e.end_date, e.start_date) + 1)
+$function$
+;
+
+create or replace function public.rbac_redact(j jsonb, p_pay boolean, p_people boolean, p_settings boolean) returns jsonb
+ language plpgsql immutable set search_path to ''
+as $function$
+-- 依權限遞迴拿掉 JSON 裡的薪資、個資、公司設定欄位；身分證字號改成遮蔽
+declare k text; v jsonb; out jsonb;
+begin
+  if p_pay and p_people and p_settings then return j; end if;
+  if jsonb_typeof(j) = 'array' then
+    return coalesce((select jsonb_agg(public.rbac_redact(x, p_pay, p_people, p_settings) order by n) from jsonb_array_elements(j) with ordinality t(x, n)), '[]'::jsonb);
+  elsif jsonb_typeof(j) <> 'object' then return j; end if;
+  out := '{}'::jsonb;
+  for k, v in select * from jsonb_each(j) loop
+    if not p_pay and k in ('rate', 'default_hourly_rate', 'insured_salary', 'hourly_rate', 'pay_type', 'allowances', 'deductions', 'gross', 'net', 'net_sum',
+        'slip', 'pay_date', 'pay_within_days', 'deduct_insurance', 'pay_method', 'cash_paid_at', 'cash_paid_by', 'cash_pending', 'amount', 'contract_text') then continue; end if;
+    if not p_people and k in ('phone', 'email', 'answers', 'docs', 'has_bank', 'birth_date', 'birth_raw', 'address', 'bank_account', 'bank_account_name', 'bank_branch',
+        'bank_code', 'pay_account', 'pay_account_name', 'pay_bank_branch', 'pay_bank_code', 'account', 'account_name', 'doc_meta', 'documents', 'photo', 'has_photo', 'experience') then continue; end if;
+    if not p_people and k = 'national_id' and jsonb_typeof(v) = 'string' then
+      out := out || jsonb_build_object(k, left(v #>> '{}', 2) || '******' || right(v #>> '{}', 2)); continue;
+    end if;
+    if not p_settings and k in ('tax_id', 'contact', 'legal_name_en') then continue; end if;
+    out := out || jsonb_build_object(k, public.rbac_redact(v, p_pay, p_people, p_settings));
+  end loop;
+  return out;
+end $function$
+;
+
+create or replace function public.admin_redact(p_token text, j jsonb) returns jsonb
+ language sql stable security definer set search_path to ''
+as $function$
+  select public.rbac_redact(j, public.admin_has_perm(p_token, 'event_pay'), public.admin_has_perm(p_token, 'people'), public.admin_has_perm(p_token, 'settings'))
+$function$
+;
+
+create or replace function public.admin_attendance(p_token text, p_event uuid) returns jsonb
+ language plpgsql stable security definer set search_path to ''
+as $function$
+begin
+  if not public.admin_event_scope_ok(p_token, p_event) then return jsonb_build_object('ok', false, 'error', 'not_today'); end if;
+  return public.admin_redact(p_token, public.admin_attendance_core(p_token, p_event));
+end $function$
+;
+
+create or replace function public.admin_recruit(p_token text, p_event uuid) returns jsonb
+ language sql stable security definer set search_path to ''
+as $function$
+  select public.admin_redact(p_token, public.admin_recruit_core(p_token, p_event))
+$function$
+;
+
+create or replace function public.admin_calendar(p_token text, p_from date, p_to date) returns jsonb
+ language sql stable security definer set search_path to ''
+as $function$
+  select public.admin_redact(p_token, public.admin_calendar_core(p_token, p_from, p_to))
+$function$
+;
+
+revoke all on function public.admin_has_perm(text, text) from public, anon, authenticated;
+revoke all on function public.admin_event_scope_ok(text, uuid) from public, anon, authenticated;
+revoke all on function public.rbac_redact(jsonb, boolean, boolean, boolean) from public, anon, authenticated;
+revoke all on function public.admin_redact(text, jsonb) from public, anon, authenticated;
+revoke all on function public.admin_attendance_core(text, uuid) from public, anon, authenticated;
+revoke all on function public.admin_recruit_core(text, uuid) from public, anon, authenticated;
+revoke all on function public.admin_calendar_core(text, date, date) from public, anon, authenticated;
+revoke all on function public.admin_attendance(text, uuid) from public;
+revoke all on function public.admin_recruit(text, uuid) from public;
+revoke all on function public.admin_calendar(text, date, date) from public;
+grant execute on function public.admin_attendance(text, uuid) to anon, authenticated, service_role;
+grant execute on function public.admin_recruit(text, uuid) to anon, authenticated, service_role;
+grant execute on function public.admin_calendar(text, date, date) to anon, authenticated, service_role;

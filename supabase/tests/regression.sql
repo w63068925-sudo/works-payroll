@@ -877,5 +877,40 @@ begin
     if (select in_notice || in_notice_minutes || (ot_approved_at is not null)::text || (early_approved_at is null)::text from public.attendance where id = att45) is distinct from 'early60truetrue' then fails := fails || ' [45f keep unchanged approval]'; end if;
   end;
 
-  if fails = '' then raise exception 'PASS 全部 45 組測試通過'; else raise exception 'FAIL%', fails; end if;
+  -- 46：督導（活動權限）看不到時薪、投保薪資、電話、完整身分證；不能改薪資欄位、看契約、記名冊匯出；只有今日權限只能看今天的活動
+  declare e46 uuid; e46o uuid; p46 uuid; h46 uuid; ap46 uuid; stok46 text := encode(extensions.gen_random_bytes(16), 'hex'); d46 date := (now() at time zone 'Asia/Taipei')::date; t46 text;
+  begin
+    insert into public.admins(username, password_hash, role_id) values ('regression-sup46', 'x', (select id from public.admin_roles where name = '督導'));
+    insert into public.admin_sessions(token_hash, admin_id, expires_at) select encode(extensions.digest(stok46, 'sha256'), 'hex'), id, now() + interval '1 hour' from public.admins where username = 'regression-sup46';
+    insert into public.events(employer_id, name, start_date, end_date, default_hourly_rate, insured_salary, recruiting, signup_code) values (emp, '回歸46', d46, d46, 233, 27470, true, 'regress-46') returning id into e46;
+    insert into public.events(employer_id, name, start_date, end_date, default_hourly_rate) values (emp, '回歸46舊', d46 - 30, d46 - 30, 200) returning id into e46o;
+    insert into public.people(national_id, name, birth_date, profile_source, phone, email) values ('Z999990461', '測試四六', '2000-01-01', 'test', '0912345678', 'r46@example.com') returning id into p46;
+    insert into public.shifts(event_id, work_date, start_time, end_time, role, headcount, rate) values (e46, d46, '10:00', '12:00', 'A', 2, 250) returning id into h46;
+    insert into public.applications(event_id, person_id, status) values (e46, p46, 'active') returning id into ap46;
+    insert into public.application_shifts(application_id, shift_id, status) values (ap46, h46, 'accepted');
+    insert into public.event_staff(event_id, person_id) values (e46, p46) on conflict do nothing;
+    insert into public.attendance(person_id, event_id, work_date, clock_in, source) values (p46, e46, d46, now() - interval '1 hour', 'qr');
+    foreach t46 in array array[public.admin_recruit(stok46, e46)::text, public.admin_attendance(stok46, e46)::text, public.admin_event_staff(stok46, e46)::text, public.admin_event(stok46, e46)::text, public.admin_calendar(stok46, d46, d46)::text] loop
+      if t46 like '%0912345678%' or t46 like '%Z999990461%' or t46 like '%27470%' or t46 like '%"rate"%' or t46 like '%default_hourly_rate%' or t46 like '%r46@example.com%' then fails := fails || ' [46a leak]'; end if;
+      if t46 like '%"ok": false%' then fails := fails || ' [46a denied]'; end if;
+    end loop;
+    if public.admin_recruit(atok, e46)::text not like '%Z999990461%' or public.admin_recruit(atok, e46)::text not like '%"rate": 250%' then fails := fails || ' [46b admin view]'; end if;
+    perform public.admin_update_event(stok46, e46, jsonb_build_object('default_hourly_rate', 999, 'insured_salary', 1, 'name', '回歸46改'));
+    if (select default_hourly_rate::int || '|' || insured_salary::int || '|' || name from public.events where id = e46) <> '233|27470|回歸46改' then fails := fails || ' [46c pay fields]'; end if;
+    perform public.admin_save_shifts(stok46, e46, h46, jsonb_build_object('work_date', d46, 'start', '10:00', 'end', '13:00', 'headcount', 2, 'rate', 999));
+    if (select rate::int || '|' || end_time from public.shifts where id = h46) <> '250|13:00:00' then fails := fails || ' [46d shift rate]'; end if;
+    if public.admin_contract(stok46, ap46)->>'error' is distinct from 'session' then fails := fails || ' [46e contract]'; end if;
+    if public.admin_log_export(stok46, 'insurance_roster', 1, '{}')->>'error' is distinct from 'session' or (public.admin_log_export(stok46, 'accepted_list', 1, '{}')->>'ok')::boolean is not true then fails := fails || ' [46f export]'; end if;
+    if (public.admin_overview(stok46)->'employer') ? 'tax_id' then fails := fails || ' [46g employer]'; end if;
+    update public.admin_roles set perms = array['today'] where name = '督導';
+    if public.admin_attendance(stok46, e46o)->>'error' is distinct from 'not_today' or public.admin_event_staff(stok46, e46o)->>'error' is distinct from 'not_today'
+       or public.admin_checkin_roster(stok46, e46o)->>'error' is distinct from 'not_today' then fails := fails || ' [46h today scope]'; end if;
+    if (public.admin_attendance(stok46, e46)->>'ok')::boolean is not true then fails := fails || ' [46i today ok]'; end if;
+    if has_function_privilege('anon', 'public.admin_recruit_core(text,uuid)', 'execute') or has_function_privilege('anon', 'public.admin_redact(text,jsonb)', 'execute')
+       or not has_function_privilege('anon', 'public.admin_recruit(text,uuid)', 'execute') then fails := fails || ' [46j grants]'; end if;
+    delete from public.attendance where event_id = e46;
+    if (public.admin_add_attendance_times(atok, e46, p46::text, d46, '10:00', '')->>'ok')::boolean is not true then fails := fails || ' [46k add by id]'; end if;
+  end;
+
+  if fails = '' then raise exception 'PASS 全部 46 組測試通過'; else raise exception 'FAIL%', fails; end if;
 end $$;

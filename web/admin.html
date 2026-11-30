@@ -386,20 +386,20 @@ function viewEvents() {
     $('newbox').innerHTML = `<form id="nf" class="card pad" style="margin-bottom:16px">
       <div class="row"><div class="grow" style="min-width:200px"><label for="en">活動名稱</label><input id="en" type="text" placeholder="12 月校園巡迴" required></div>
       <div><label for="es">開始日</label><input id="es" type="date" required></div><div><label for="ee">結束日（單日可留空）</label><input id="ee" type="date"></div></div>
-      <div class="row" style="margin-top:12px"><div><label for="eh">預設時薪</label><input id="eh" type="text" inputmode="decimal" placeholder="200" style="width:120px"></div>
+      <div class="row" style="margin-top:12px">${can('event_pay') ? '<div><label for="eh">預設時薪</label><input id="eh" type="text" inputmode="decimal" placeholder="200" style="width:120px"></div>' : ''}
       <div><label for="eb">滿 4 小時休息（分，照常給薪）</label><input id="eb" type="text" inputmode="numeric" value="30" style="width:150px"></div>
-      ${payModeHtml('np', null)}
+      ${can('event_pay') ? payModeHtml('np', null) : ''}
       <span class="grow"></span><button type="button" class="btn ghost" id="nc">取消</button><button class="btn">建立活動</button></div><div id="nm" style="margin-top:12px"></div></form>`;
     $('en').focus();
-    bindPayMode('np');
+    if (can('event_pay')) bindPayMode('np');
     $('nc').onclick = () => { $('newbox').innerHTML = ''; };
     $('nf').onsubmit = async ev => {
       ev.preventDefault();
-      const pm = readPayMode('np');
-      if ($('npmode').value === 'date' && !pm.pay_date) { $('nm').innerHTML = '<div class="msg err">請選擇發薪日。</div>'; return; }
+      const pm = can('event_pay') ? readPayMode('np') : {};
+      if (can('event_pay') && $('npmode').value === 'date' && !pm.pay_date) { $('nm').innerHTML = '<div class="msg err">請選擇發薪日。</div>'; return; }
       const r = await rpc('admin_create_event', { p_patch: Object.assign({ name: $('en').value, start_date: $('es').value, end_date: $('ee').value, default_break_minutes: $('eb').value }, pm) });
       if (!r.ok) { $('nm').innerHTML = '<div class="msg err">' + (PAY_ERR[r.error] || (r.error === 'bad_name' ? '請填活動名稱。' : '請確認日期，結束日不能早於開始日。')) + '</div>'; return; }
-      if ($('eh').value) await rpc('admin_update_event', { p_id: r.id, p_patch: { default_hourly_rate: $('eh').value } });
+      if ($('eh') && $('eh').value) await rpc('admin_update_event', { p_id: r.id, p_patch: { default_hourly_rate: $('eh').value } });
       S.filter.nextRtab = 'shifts'; flash('ok', '活動與報名連結已建立。先新增班次，再把報名連結傳給工讀生。'); go('#/events/' + r.id + '/staff');
     };
   };
@@ -622,10 +622,10 @@ const recruitShifts = {
       : rc.mode === 'plans' ? '方案制：勾選班次建立方案，報名連結只會列出方案讓工讀生選一個（整組報名）。還沒建立方案時，報名連結維持自選班次。'
       : '工讀生打開報名連結會看到全部班次自己勾選。要限制某些人只能報特定組合，勾選班次產生專屬連結（拿到的人只看得到這幾班，且要整組報名）。';
     return `<div class="row" style="margin-bottom:12px;align-items:center"><p class="sub grow">${esc(intro)}</p><a class="btn ghost sm" style="display:inline-flex;align-items:center;text-decoration:none" href="#/calendar/${esc((rc.shifts[0] ? rc.shifts[0].work_date : today()).slice(0, 7))}/${esc(location.hash.split('/')[2] || '')}">行事曆檢視</a><button class="btn sm" id="newshift">新增班次</button></div>` + splitWrap(`
-      <div class="card tablebox"><table><thead><tr>${pool ? '' : '<th data-xh="選取"><input type="checkbox" id="pall" aria-label="全選班次"></th>'}<th>日期</th><th>時段</th><th>崗位</th><th class="r">時薪</th><th class="r">錄取 / 名額</th><th class="r">待審</th></tr></thead>
+      <div class="card tablebox"><table><thead><tr>${pool ? '' : '<th data-xh="選取"><input type="checkbox" id="pall" aria-label="全選班次"></th>'}<th>日期</th><th>時段</th><th>崗位</th>${can('event_pay') ? '<th class="r">時薪</th>' : ''}<th class="r">錄取 / 名額</th><th class="r">待審</th></tr></thead>
       <tbody>${rc.shifts.map(x => `<tr data-k="${esc(x.id)}" class="${S.detail && S.detail.key === x.id ? 'on' : ''}">${pool ? '' : `<td><input type="checkbox" class="pck" data-id="${esc(x.id)}" ${ps.has(x.id) ? 'checked' : ''} aria-label="選取 ${esc(shiftLabel(x))}"></td>`}<td>${esc(d(x.work_date))}</td><td>${esc(x.start)}–${esc(x.end)}${x.overnight ? ' <span class="dim">翌日</span>' : ''}</td><td>${esc(x.role || '—')}</td>
-        <td class="r">${x.rate != null ? money(x.rate) : cfg.default_hourly_rate != null ? money(cfg.default_hourly_rate) + ' <span class="dim">預設</span>' : '<span class="badge warn">未設</span>'}</td>
-        <td class="r">${x.accepted >= x.headcount ? '<span class="badge ok">已額滿 ' + x.accepted + ' / ' + x.headcount + '</span>' : x.accepted + ' / ' + x.headcount}</td><td class="r">${x.applied || '—'}</td></tr>`).join('') || `<tr><td colspan="${pool ? 6 : 7}" class="empty">還沒有班次，按「新增班次」開始。</td></tr>`}</tbody></table></div>
+        ${can('event_pay') ? `<td class="r">${x.rate != null ? money(x.rate) : cfg.default_hourly_rate != null ? money(cfg.default_hourly_rate) + ' <span class="dim">預設</span>' : '<span class="badge warn">未設</span>'}</td>` : ''}
+        <td class="r">${x.accepted >= x.headcount ? '<span class="badge ok">已額滿 ' + x.accepted + ' / ' + x.headcount + '</span>' : x.accepted + ' / ' + x.headcount}</td><td class="r">${x.applied || '—'}</td></tr>`).join('') || `<tr><td colspan="${(pool ? 6 : 7) - (can('event_pay') ? 0 : 1)}" class="empty">還沒有班次，按「新增班次」開始。</td></tr>`}</tbody></table></div>
       ${!pool && ps.size ? `<form id="pf" class="bulk" style="flex-wrap:wrap;gap:8px"><span class="grow" style="min-width:160px">已選 ${ps.size} 個班次${ps.size > 1 ? '（整組報名）' : ''}</span>
         <input id="pn" type="text" maxlength="40" placeholder="方案名稱" title="方案名稱，可以修改" value="${esc(S.pnameEdited ? S.pname || '' : rc.shifts.filter(x => ps.has(x.id)).map(x => x.role || x.start).join('＋').slice(0, 40))}" style="width:220px"><input id="ph" type="text" inputmode="numeric" placeholder="名額（可空白）" style="width:120px">
         <button class="btn">${rc.mode === 'plans' ? '建立方案' : '產生專屬連結'}</button></form>` : ''}`) + `
@@ -739,9 +739,9 @@ const stepAtt = {
     const c = S.cache, cfg = c.settings;
     const open = c.att.filter(r => r.clock_in && !r.clock_out).length;
     return `<div class="card pad" style="margin-bottom:14px"><div class="row">
-        <div><label for="hr">預設時薪</label><input id="hr" type="text" inputmode="decimal" value="${esc(cfg.default_hourly_rate == null ? '' : Number(cfg.default_hourly_rate))}" placeholder="200" style="width:110px"></div>
+        ${can('event_pay') ? `<div><label for="hr">預設時薪</label><input id="hr" type="text" inputmode="decimal" value="${esc(cfg.default_hourly_rate == null ? '' : Number(cfg.default_hourly_rate))}" placeholder="200" style="width:110px"></div>` : ''}
         <div><label for="br">滿 4 小時休息（分，照常給薪）</label><input id="br" type="text" inputmode="numeric" value="${esc(cfg.default_break_minutes)}" style="width:150px"></div>
-        <div><label for="ins">勞保月投保薪資</label><input id="ins" type="text" inputmode="numeric" value="${esc(Number(cfg.insured_salary))}" style="width:130px"></div>
+        ${can('event_pay') ? `<div><label for="ins">勞保月投保薪資</label><input id="ins" type="text" inputmode="numeric" value="${esc(Number(cfg.insured_salary))}" style="width:130px"></div>` : ''}
         <div><label for="grace">遲到寬限（分）</label><input id="grace" type="text" inputmode="numeric" value="${esc(cfg.late_grace_minutes == null ? '' : cfg.late_grace_minutes)}" placeholder="全站 ${esc(cfg.late_grace_default || '0')}" style="width:120px" title="表定上班後這幾分鐘內簽到算準時，工資從表定時間起算。空白＝用全站設定"></div>
         <button class="btn ghost" id="cfgsave">儲存設定</button><span class="grow"></span>
         <button class="btn ghost" id="addatt">補登出勤</button>${can('event_pay') ? '<button class="btn" id="gen">依出勤產生薪資單</button>' : ''}</div></div>
@@ -758,7 +758,7 @@ const stepAtt = {
     on('tbody tr[data-k]', 'click', (ev, tr) => openDetail('att', tr.dataset.k, e));
     $('addatt').onclick = () => openDetail('addatt', 'new', e);
     $('cfgsave').onclick = async () => {
-      const r = await rpc('admin_update_event', { p_id: e.id, p_patch: { default_break_minutes: $('br').value, default_hourly_rate: $('hr').value, insured_salary: $('ins').value, late_grace_minutes: $('grace').value } });
+      const r = await rpc('admin_update_event', { p_id: e.id, p_patch: Object.assign({ default_break_minutes: $('br').value, late_grace_minutes: $('grace').value }, $('hr') ? { default_hourly_rate: $('hr').value, insured_salary: $('ins').value } : {}) });
       flash(r.ok ? 'ok' : 'err', r.ok ? '設定已儲存。時薪與投保薪資在重新產生薪資單時套用。' : evErr(r, e, '儲存失敗，請確認時薪、休息分鐘、投保薪資都是數字，遲到寬限是 0–60 分鐘（或空白）。')); refreshEvent(e, 'att');
     };
     if ($('gen')) $('gen').onclick = async () => {
@@ -1010,7 +1010,7 @@ async function openDetail(kind, key, e, keepScroll) {
         <div class="row" style="gap:6px">${['accepted', 'waitlist', 'rejected'].map(st => `<button class="btn ${a.shifts[x.id] === st ? '' : 'ghost'} sm" data-one="${esc(x.id)}" data-st="${st}">${AST[st][0]}</button>`).join('')}</div></div>`).join('')}
       <button class="btn block" id="accall">錄取全部報名的班次</button>
       <h2>勞動契約</h2><p class="sub">${a.contract_accepted_at ? '已於 ' + esc(new Intl.DateTimeFormat('zh-TW', { timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(a.contract_accepted_at))) + ' 線上確認。' : Object.values(a.shifts).includes('accepted') ? '已錄取，等待本人登入確認。錄取的班次有變動時需要重新確認。' : '錄取後由本人登入確認。'}</p>
-      ${Object.values(a.shifts).includes('accepted') ? '<button class="link" id="ctext">查看契約內容</button><div id="ctbox"></div>' : ''}`;
+      ${Object.values(a.shifts).includes('accepted') && can('event_pay') ? '<button class="link" id="ctext">查看契約內容</button><div id="ctbox"></div>' : ''}`;
     bindClose();
     $('toperson').onclick = () => go('#/people/' + a.person_id);
     if ($('photo')) $('photo').onclick = () => viewDoc(a.person_id, 'photo');
@@ -1034,13 +1034,13 @@ async function openDetail(kind, key, e, keepScroll) {
       ${x ? '' : `<label for="su">到（同樣的班連續多天，單日可留空）</label><input id="su" type="date" value="${esc(e.end_date && e.end_date !== e.start_date ? e.end_date : '')}">`}
       <div class="row" style="margin-top:14px"><div class="grow"><label for="ss">開始</label><select id="ss">${timeOpts(x ? x.start : '')}</select></div><div class="grow"><label for="se">結束</label><select id="se">${timeOpts(x ? x.end : '')}</select></div></div>
       <label for="sr">崗位</label><input id="sr" type="text" placeholder="PT" value="${esc(x ? x.role || '' : '')}">
-      <div class="row" style="margin-top:14px"><div class="grow"><label for="sh">需要人數</label><input id="sh" type="text" inputmode="numeric" value="${esc(x ? x.headcount : '1')}"></div><div class="grow"><label for="sp">時薪（留空＝活動預設）</label><input id="sp" type="text" inputmode="decimal" value="${esc(x && x.rate != null ? Number(x.rate) : '')}"></div></div>
+      <div class="row" style="margin-top:14px"><div class="grow"><label for="sh">需要人數</label><input id="sh" type="text" inputmode="numeric" value="${esc(x ? x.headcount : '1')}"></div>${can('event_pay') ? `<div class="grow"><label for="sp">時薪（留空＝活動預設）</label><input id="sp" type="text" inputmode="decimal" value="${esc(x && x.rate != null ? Number(x.rate) : '')}"></div>` : ''}</div>
       <label for="sn">備註（工讀生看得到）</label><input id="sn" type="text" placeholder="需自備黑色長褲" value="${esc(x ? x.note || '' : '')}">
       <div id="dm" style="margin-top:12px"></div><button class="btn block" id="save">${x ? '儲存' : '建立班次'}</button>
       ${x ? '<button class="link" id="del" style="margin-top:12px;color:var(--danger)">刪除班次</button><p class="sub" style="margin-top:8px">修改已有人錄取的班次，錄取者需要重新確認契約。</p>' : '<p class="sub" style="margin-top:10px">結束時間早於開始時間會視為跨夜班。</p>'}`;
     bindClose();
     $('save').onclick = async () => {
-      const r = await rpc('admin_save_shifts', { p_event: e.id, p_shift: x ? key : null, p_patch: { work_date: $('sd').value, until_date: $('su') ? $('su').value : '', start: $('ss').value, end: $('se').value, role: $('sr').value, headcount: $('sh').value, rate: $('sp').value, note: $('sn').value } });
+      const r = await rpc('admin_save_shifts', { p_event: e.id, p_shift: x ? key : null, p_patch: { work_date: $('sd').value, until_date: $('su') ? $('su').value : '', start: $('ss').value, end: $('se').value, role: $('sr').value, headcount: $('sh').value, rate: $('sp') ? $('sp').value : '', note: $('sn').value } });
       if (!r.ok) { $('dm').innerHTML = '<div class="msg err">' + ({ below_accepted: '人數不能少於已錄取人數。', overlap: '改了之後會跟某位錄取者的其他班次時間重疊，請先調整他的錄取。',
         outside_event: '班次日期不在活動期間（' + d(r.start_date) + (r.end_date !== r.start_date ? '–' + d(r.end_date) : '') + '）內。請先按上方「編輯活動」把活動日期延長，再新增這個班次。' }[r.error] || '請確認日期、時間（例如 10:00）與人數。') + '</div>'; return; }
       flash('ok', x ? '班次已更新。' : '已建立 ' + r.count + ' 個班次。'); S.detail = null; refreshEvent(e, 'staff');
@@ -1056,7 +1056,7 @@ async function openDetail(kind, key, e, keepScroll) {
   if (kind === 'addatt') {
     const staff = (S.cache.staff || []).slice().sort((a1, b1) => String(a1.name).localeCompare(String(b1.name), 'zh-Hant'));
     box.innerHTML = `${close}<h1 style="font-size:19px">補登出勤</h1><p class="sub" style="margin-top:4px">給忘記掃碼簽到的人，選人後直接填上下班時間。下班時間比上班早就當作隔天。<b>已經有出勤的人，直接點左邊表格那一列就能改時間。</b></p>
-      <label for="xwho">人員</label><select id="xwho"><option value="">選擇這場的人員</option>${staff.map(p => `<option value="${esc(p.national_id)}">${esc(p.name)}</option>`).join('')}<option value="__other">其他人（輸入身分證字號）</option></select>
+      <label for="xwho">人員</label><select id="xwho"><option value="">選擇這場的人員</option>${staff.map(p => `<option value="${esc(p.person_id)}">${esc(p.name)}</option>`).join('')}<option value="__other">其他人（輸入身分證字號）</option></select>
       <div id="xidbox" hidden><label for="xid">身分證字號</label><input id="xid" type="text" maxlength="10" autocapitalize="characters"></div>
       <label for="xd">日期</label><input id="xd" type="date" value="${esc(e.start_date || '')}">
       <div class="row" style="margin-top:14px"><div class="grow"><label for="xin">上班時間</label><input id="xin" type="time"></div><div class="grow"><label for="xout">下班時間（可先空白）</label><input id="xout" type="time"></div></div>
