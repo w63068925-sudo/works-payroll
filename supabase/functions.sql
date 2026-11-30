@@ -2913,6 +2913,29 @@ end $function$
 revoke all on function public.admin_event_people_export(text, uuid) from public;
 grant execute on function public.admin_event_people_export(text, uuid) to anon, authenticated;
 
+CREATE OR REPLACE FUNCTION public.payee_name_norm(t text)
+ RETURNS text
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO ''
+AS $function$
+-- 戶名比對用：去空白、全形括號與加減號轉半形、去掉造字說明的括號（內含 + 或 -，例如「(女+予)」）、去掉中文名後面附的英文拼音
+  select regexp_replace(regexp_replace(translate(regexp_replace(coalesce(t, ''), '\s', '', 'g'), '（）＋－−—', '()+---'),
+    '\([^()]*[+-][^()]*\)', '', 'g'), '(?<=[^\x01-\x7f])[A-Za-z.,''-]+$', '');
+$function$
+;
+CREATE OR REPLACE FUNCTION public.payee_is_self(p_name text, p_account_name text)
+ RETURNS boolean
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO ''
+AS $function$
+  select public.payee_name_norm(p_name) <> '' and public.payee_name_norm(p_name) = public.payee_name_norm(p_account_name);
+$function$
+;
+revoke all on function public.payee_name_norm(text) from public, anon, authenticated;
+revoke all on function public.payee_is_self(text, text) from public, anon, authenticated;
+
 CREATE OR REPLACE FUNCTION public.admin_ai_import(p_token text, p_payload jsonb, p_event uuid DEFAULT NULL::uuid, p_commit boolean DEFAULT false)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -3012,7 +3035,7 @@ begin
     if v_bank is null and btrim(coalesce(x->>'bank_code','')) <> '' then v_warns := v_warns || '銀行代碼看不懂'::text; end if;
     v_branch := nullif(left(btrim(coalesce(x->>'bank_branch','')), 40), '');
     v_acct_name := nullif(left(btrim(coalesce(x->>'bank_account_name','')), 40), '');
-    if v_acct_name is not null and v_acct_name <> v_name then v_warns := v_warns || '戶名不是本人'::text; end if;
+    if v_acct_name is not null and not public.payee_is_self(v_name, v_acct_name) then v_warns := v_warns || '戶名不是本人'::text; end if;
     if cardinality(v_errs) = 0 then
       select * into pr from public.people where national_id = v_nid;
       if pr.id is not null then
@@ -3084,7 +3107,7 @@ begin
         if v_net is not null and v_net <> v_gross + v_allow - v_ins then
           insert into public.data_issues(event_id, payslip_id, person_id, severity, code, detail) values (e.id, v_slip, v_pid, 'warn', 'net_mismatch', format('AI 匯入：表上撥款 %s，計算 %s', v_net, v_gross + v_allow - v_ins));
         end if;
-        if v_acct_name is not null and v_acct_name <> v_name then
+        if v_acct_name is not null and not public.payee_is_self(v_name, v_acct_name) then
           insert into public.data_issues(event_id, payslip_id, person_id, severity, code, detail) values (e.id, v_slip, v_pid, 'warn', 'payee_not_self', format('戶名「%s」不是本人', v_acct_name));
         end if;
         n_slip := n_slip + 1;
