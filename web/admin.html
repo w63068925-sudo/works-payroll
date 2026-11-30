@@ -390,13 +390,14 @@ function viewEvents() {
       <div class="row" style="margin-top:12px">${can('event_pay') ? '<div><label for="eh">預設時薪</label><input id="eh" type="text" inputmode="decimal" placeholder="200" style="width:120px"></div>' : ''}
       <div><label for="eb">滿 4 小時休息（分，照常給薪）</label><input id="eb" type="text" inputmode="numeric" value="30" style="width:150px"></div>
       ${can('event_pay') ? payModeHtml('np', null) : ''}
+      ${can('event_pay') ? PAYM_HTML('npm', 'transfer') : ''}
       <span class="grow"></span><button type="button" class="btn ghost" id="nc">取消</button><button class="btn">建立活動</button></div><div id="nm" style="margin-top:12px"></div></form>`;
     $('en').focus();
     if (can('event_pay')) bindPayMode('np');
     $('nc').onclick = () => { $('newbox').innerHTML = ''; };
     $('nf').onsubmit = async ev => {
       ev.preventDefault();
-      const pm = can('event_pay') ? readPayMode('np') : {};
+      const pm = can('event_pay') ? Object.assign(readPayMode('np'), { pay_method: $('npm').value }) : {};
       if (can('event_pay') && $('npmode').value === 'date' && !pm.pay_date) { $('nm').innerHTML = '<div class="msg err">請選擇發薪日。</div>'; return; }
       const r = await rpc('admin_create_event', { p_patch: Object.assign({ name: $('en').value, start_date: $('es').value, end_date: $('ee').value, default_break_minutes: $('eb').value }, pm) });
       if (!r.ok) { $('nm').innerHTML = '<div class="msg err">' + (PAY_ERR[r.error] || (r.error === 'bad_name' ? '請填活動名稱。' : '請確認日期，結束日不能早於開始日。')) + '</div>'; return; }
@@ -471,6 +472,8 @@ async function viewEvent(id, step) {
 }
 async function refreshEvent(e, step) { await loadOverview(); S.cache.stale = true; return viewEvent(e.id, step || location.hash.split('/')[3]); }
 
+// 活動的薪資發放方式：轉帳要求匯款帳戶與存摺封面；現金不需要（需活動薪資權限才顯示）
+const PAYM_HTML = (id, v) => `<div><label for="${id}">薪資發放方式</label><select id="${id}"><option value="transfer" ${v !== 'cash' ? 'selected' : ''}>轉帳（工讀生要填匯款帳戶、上傳存摺封面）</option><option value="cash" ${v === 'cash' ? 'selected' : ''}>現金（不需要匯款帳戶與存摺）</option></select></div>`;
 // 編輯活動基本資料：名稱、日期、地點、說明（時薪、發薪日等在各步驟裡設定）
 async function toggleEditEvent(e, step) {
   const box = $('joinbox');
@@ -483,6 +486,7 @@ async function toggleEditEvent(e, step) {
       <div><label for="efe">結束日（單日可留空）</label><input id="efe" type="date" value="${esc(e.end_date && e.end_date !== e.start_date ? e.end_date : '')}"></div></div>
     <label for="efl">工作地點</label><input id="efl" type="text" value="${esc(rc.location || '')}" placeholder="國立成功大學 光復校區">
     <label for="efd">活動說明（顯示在報名頁）</label><textarea id="efd" style="height:90px" placeholder="集合時間、服裝、注意事項">${esc(rc.description || '')}</textarea>
+    ${can('event_pay') ? '<div style="margin-top:12px">' + PAYM_HTML('efpm', e.pay_method) + '<p class="sub" style="margin-top:6px">改為現金後，新產生的薪資單會是現金；已產生的薪資單請到「發薪」用「改為現金」調整。</p></div>' : ''}
     <p class="sub" style="margin-top:8px">改名稱或地點時，已確認契約的人需要重新確認。時薪、休息、投保薪資在「出勤」設定，發薪日在「發薪」設定。</p>
     <div id="efm" style="margin-top:10px"></div>
     <div class="row" style="margin-top:6px"><span class="grow"></span><button type="button" class="btn ghost" id="efc">取消</button><button class="btn" id="efsave">儲存</button></div></form>`;
@@ -493,6 +497,7 @@ async function toggleEditEvent(e, step) {
     const err = t => { $('efm').innerHTML = '<div class="msg err">' + esc(t) + '</div>'; $('efsave').disabled = false; };
     $('efsave').disabled = true;
     const patch = { name: $('efn').value };
+    if ($('efpm') && $('efpm').value !== (e.pay_method || 'transfer')) patch.pay_method = $('efpm').value;
     const ns = $('efs').value, ne = $('efe').value;
     if (ns !== (e.start_date || '')) patch.start_date = ns;
     if ((ne || ns) !== (e.end_date || e.start_date || '')) patch.end_date = ne || ns;

@@ -210,7 +210,7 @@ AS $function$
 declare v_actor text := public.admin_actor(p_token, 'events'); v_id uuid; v_s date; v_e date; v_pay date; v_days int;
 begin
   if v_actor is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
-  if not public.admin_has_perm(p_token, 'event_pay') then p_patch := p_patch - 'pay_date' - 'pay_within_days'; end if;
+  if not public.admin_has_perm(p_token, 'event_pay') then p_patch := p_patch - 'pay_date' - 'pay_within_days' - 'pay_method'; end if;
   if length(btrim(coalesce(p_patch->>'name',''))) < 2 then return jsonb_build_object('ok', false, 'error', 'bad_name'); end if;
   begin
     v_s := (p_patch->>'start_date')::date; v_e := coalesce(nullif(p_patch->>'end_date','')::date, v_s);
@@ -222,8 +222,9 @@ begin
   if v_pay is not null and v_pay < v_e then return jsonb_build_object('ok', false, 'error', 'pay_before_end'); end if;
   if v_days is not null and (v_days < 0 or v_days > 90) then return jsonb_build_object('ok', false, 'error', 'bad_pay'); end if;
   if v_pay is not null then v_days := null; end if;
-  insert into public.events(employer_id, name, start_date, end_date, pay_date, pay_within_days, default_break_minutes)
-  select id, btrim(p_patch->>'name'), v_s, v_e, v_pay, v_days, coalesce(nullif(p_patch->>'default_break_minutes','')::int, 0)
+  if coalesce(p_patch->>'pay_method', 'transfer') not in ('transfer', 'cash') then return jsonb_build_object('ok', false, 'error', 'bad_pay_method'); end if;
+  insert into public.events(employer_id, name, start_date, end_date, pay_date, pay_within_days, default_break_minutes, pay_method)
+  select id, btrim(p_patch->>'name'), v_s, v_e, v_pay, v_days, coalesce(nullif(p_patch->>'default_break_minutes','')::int, 0), coalesce(p_patch->>'pay_method', 'transfer')
   from public.employers order by created_at limit 1 returning id into v_id;
   insert into public.audit_log(actor, action, table_name, row_id, detail) values (v_actor, 'event_created', 'events', v_id, p_patch);
   return jsonb_build_object('ok', true, 'id', v_id);
@@ -598,7 +599,7 @@ begin
     'events', coalesce((select jsonb_agg(x order by (x->>'start_date') desc nulls last) from (
       select jsonb_build_object('id', e.id, 'name', e.name, 'start_date', e.start_date, 'end_date', e.end_date,
         'pay_date', e.pay_date, 'pay_within_days', e.pay_within_days, 'closed_at', e.closed_at, 'archived_at', e.archived_at, 'recruiting', e.recruiting,
-        'shift_window', public.event_live_window(e.id),
+        'shift_window', public.event_live_window(e.id), 'pay_method', e.pay_method,
         'total', count(s.id), 'draft', count(s.id) filter (where s.status = 'draft'),
         'published', count(s.id) filter (where s.status = 'published'), 'void', count(s.id) filter (where s.status = 'void'),
         'net_sum', coalesce(sum(s.net) filter (where s.status <> 'void'), 0),
@@ -1157,7 +1158,7 @@ begin
   if v_actor is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
   -- 時薪、投保薪資、發薪日屬薪資設定，沒有 event_pay 權限就不改（其餘欄位照存）
   if not public.admin_has_perm(p_token, 'event_pay') then
-    p_patch := p_patch - 'default_hourly_rate' - 'insured_salary' - 'pay_date' - 'pay_within_days' - 'apply_to_payslips'; v_apply := false;
+    p_patch := p_patch - 'default_hourly_rate' - 'insured_salary' - 'pay_date' - 'pay_within_days' - 'apply_to_payslips' - 'pay_method'; v_apply := false;
   end if;
   select * into e from public.events where id = p_id for update;
   if e.id is null then return jsonb_build_object('ok', false, 'error', 'not_found'); end if;
@@ -1182,6 +1183,7 @@ begin
   if v_days is not null and (v_days < 0 or v_days > 90) then return jsonb_build_object('ok', false, 'error', 'bad_pay'); end if;
   -- 兩種方式互斥：指定日期優先
   if p_patch ? 'pay_date' and v_pay is not null then v_days := null; end if;
+  if p_patch ? 'pay_method' and p_patch->>'pay_method' not in ('transfer', 'cash') then return jsonb_build_object('ok', false, 'error', 'bad_pay_method'); end if;
   begin
     update public.events set
       name = v_name, start_date = v_start, end_date = v_end,
@@ -1189,6 +1191,7 @@ begin
       default_break_minutes = case when p_patch ? 'default_break_minutes' then coalesce(nullif(p_patch->>'default_break_minutes','')::int, 0) else default_break_minutes end,
       default_hourly_rate = case when p_patch ? 'default_hourly_rate' then nullif(p_patch->>'default_hourly_rate','')::numeric else default_hourly_rate end,
       insured_salary = case when p_patch ? 'insured_salary' then coalesce(nullif(p_patch->>'insured_salary','')::numeric, 11100) else insured_salary end,
+      pay_method = case when p_patch ? 'pay_method' then p_patch->>'pay_method' else pay_method end,
       late_grace_minutes = case when p_patch ? 'late_grace_minutes' then nullif(btrim(coalesce(p_patch->>'late_grace_minutes','')),'')::int else late_grace_minutes end
     where id = p_id;
   exception when others then return jsonb_build_object('ok', false, 'error', 'bad_value'); end;
@@ -1652,8 +1655,8 @@ begin
   if coalesce((e.form_config->>'photo')::boolean, false) and not exists (select 1 from public.people_documents where person_id = v_pid and kind = 'photo') then
     return jsonb_build_object('ok', false, 'error', 'missing_photo');
   end if;
-  if jsonb_array_length(public.person_missing_docs(v_pid)) > 0 then
-    return jsonb_build_object('ok', false, 'error', 'missing_docs', 'missing', public.person_missing_docs(v_pid));
+  if jsonb_array_length(public.person_missing_docs(v_pid, e.pay_method = 'transfer')) > 0 then
+    return jsonb_build_object('ok', false, 'error', 'missing_docs', 'missing', public.person_missing_docs(v_pid, e.pay_method = 'transfer'));
   end if;
   if coalesce((p_data->>'nda')::boolean, false) is not true then return jsonb_build_object('ok', false, 'error', 'need_nda'); end if;
   if v_ids is not null and cardinality(v_ids) > 0 then
@@ -1741,26 +1744,42 @@ begin
 end $function$
 ;
 
-CREATE OR REPLACE FUNCTION public.payroll_clean_profile(p jsonb, p_name text)
+CREATE OR REPLACE FUNCTION public.payroll_clean_profile(p jsonb, p_name text, p_bank_optional boolean)
  RETURNS jsonb
  LANGUAGE plpgsql
  IMMUTABLE
  SET search_path TO ''
 AS $function$
+-- p_bank_optional：只領現金的人，銀行代碼與帳號都空白時不檢查匯款帳戶；有填就照常檢查
 declare v_phone text := regexp_replace(coalesce(p->>'phone',''), '\D', '', 'g');
   v_code text := btrim(coalesce(p->>'bank_code','')); v_acct text := regexp_replace(coalesce(p->>'bank_account',''), '\D', '', 'g');
   v_an text := btrim(coalesce(p->>'bank_account_name','')); v_addr text := btrim(coalesce(p->>'address','')); v_email text := lower(btrim(coalesce(p->>'email','')));
+  v_skip boolean := coalesce(p_bank_optional, false) and v_code = '' and v_acct = '';
 begin
   if v_phone !~ '^09\d{8}$' then return jsonb_build_object('error', 'bad_phone'); end if;
   if length(v_addr) < 8 then return jsonb_build_object('error', 'bad_address'); end if;
   if v_email = '' and public.require_email() then return jsonb_build_object('error', 'no_email'); end if;
   if v_email <> '' and (length(v_email) > 120 or v_email !~ '^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$') then return jsonb_build_object('error', 'bad_email'); end if;
+  if v_skip then
+    return jsonb_build_object('phone', v_phone, 'address', v_addr, 'email', nullif(v_email,''), 'bank_code', null, 'bank_branch', null, 'bank_account_name', null, 'bank_account', null);
+  end if;
   if v_code !~ '^\d{3}$' then return jsonb_build_object('error', 'bad_bank_code'); end if;
   if v_acct !~ '^\d{6,16}$' then return jsonb_build_object('error', 'bad_bank_account'); end if;
   if v_an <> btrim(p_name) then return jsonb_build_object('error', 'payee_not_self'); end if;
   return jsonb_build_object('phone', v_phone, 'address', v_addr, 'email', nullif(v_email,''), 'bank_code', v_code,
     'bank_branch', nullif(btrim(coalesce(p->>'bank_branch','')),''), 'bank_account_name', v_an, 'bank_account', v_acct);
 end $function$
+;
+revoke all on function public.payroll_clean_profile(jsonb, text, boolean) from public, anon, authenticated;
+
+CREATE OR REPLACE FUNCTION public.payroll_clean_profile(p jsonb, p_name text)
+ RETURNS jsonb
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO ''
+AS $function$
+  select public.payroll_clean_profile(p, p_name, false);
+$function$
 ;
 
 CREATE OR REPLACE FUNCTION public.payroll_clock(p_token text, p_ticket text, p_action text, p_ack boolean DEFAULT false)
@@ -2239,7 +2258,7 @@ CREATE OR REPLACE FUNCTION public.payroll_join_info(p_join text)
  STABLE SECURITY DEFINER
  SET search_path TO ''
 AS $function$
-  select coalesce((select jsonb_build_object('ok', true, 'event', e.name, 'employer', em.name)
+  select coalesce((select jsonb_build_object('ok', true, 'event', e.name, 'employer', em.name, 'pay_method', e.pay_method)
     from public.events e join public.employers em on em.id = e.employer_id
     where e.id = (select t.event_id from public.join_target(p_join) t) and coalesce(e.end_date, e.start_date) >= (now() at time zone 'Asia/Taipei')::date - 1),
     jsonb_build_object('ok', false, 'error', 'bad_join'));
@@ -2386,11 +2405,12 @@ CREATE OR REPLACE FUNCTION public.person_incomplete(p_person uuid)
  STABLE SECURITY DEFINER
  SET search_path TO ''
 AS $function$
-  select case when docs = '[]'::jsonb and bank_ok then null
-    else jsonb_build_object('docs', docs, 'bank', not bank_ok) end
-  from (select public.person_missing_docs(p.id) docs,
+  -- 只領現金的人不需要匯款帳戶與存摺
+  select case when docs = '[]'::jsonb and (bank_ok or not need_bank) then null
+    else jsonb_build_object('docs', docs, 'bank', need_bank and not bank_ok) end
+  from (select public.person_missing_docs(p.id, nb.need_bank) docs, nb.need_bank,
       coalesce(p.bank_code,'') ~ '^\d{3}$' and coalesce(p.bank_account,'') ~ '^\d{6,16}$' bank_ok
-    from public.people p where p.id = p_person) t;
+    from public.people p, lateral (select public.person_needs_bank(p.id) need_bank) nb where p.id = p_person) t;
 $function$
 ;
 revoke execute on function public.person_incomplete(uuid) from public, anon, authenticated;
@@ -2476,7 +2496,8 @@ begin
   return jsonb_build_object('ok', true,
     'has_photo', exists (select 1 from public.people_documents where person_id = v_pid and kind = 'photo'),
     'documents', coalesce((select jsonb_object_agg(d.kind, d.uploaded_at) from public.people_documents d where d.person_id = v_pid), '{}'::jsonb),
-    'missing_docs', public.person_missing_docs(v_pid),
+    'missing_docs', public.person_missing_docs(v_pid, coalesce((select ev.pay_method from public.events ev where ev.id = (select t.event_id from public.join_target(p_join) t)), 'transfer') = 'transfer'),
+    'pay_method', coalesce((select ev.pay_method from public.events ev where ev.id = (select t.event_id from public.join_target(p_join) t)), 'transfer'),
     'linked', exists (select 1 from public.people where id = v_pid and line_user_id is not null),
     'application', case when a.id is null then null else jsonb_build_object('status', a.status, 'answers', a.answers, 'experience', a.experience,
       'contract_accepted_at', a.contract_accepted_at, 'plan_id', a.plan_id,
@@ -2583,7 +2604,7 @@ begin
   return (select jsonb_build_object('ok', true, 'profile', jsonb_build_object(
       'name', p.name, 'national_id', public.payroll_mask_id(p.national_id), 'birth_date', p.birth_date, 'phone', p.phone, 'email', p.email,
       'address', p.address, 'bank_code', p.bank_code, 'bank_branch', p.bank_branch, 'bank_account_name', p.bank_account_name, 'bank_account', p.bank_account,
-      'default_password', p.password_changed_at is null, 'linked', p.line_user_id is not null, 'require_line', public.recruit_need_line(), 'require_email', public.require_email(),
+      'default_password', p.password_changed_at is null, 'linked', p.line_user_id is not null, 'require_line', public.recruit_need_line(), 'require_email', public.require_email(), 'need_bank', public.person_needs_bank(p.id),
       'documents', coalesce((select jsonb_object_agg(d.kind, d.uploaded_at) from public.people_documents d where d.person_id = p.id), '{}'::jsonb)))
     from public.people p where p.id = v_pid);
 end $function$
@@ -2615,7 +2636,7 @@ begin
   v_age := extract(year from age((now() at time zone 'Asia/Taipei')::date, v_bd))::int;
   if v_age < 15 then return jsonb_build_object('ok', false, 'error', 'too_young'); end if;
   if exists (select 1 from public.people where national_id = v_nid) then return jsonb_build_object('ok', false, 'error', 'exists'); end if;
-  c := public.payroll_clean_profile(p_data, v_name);
+  c := public.payroll_clean_profile(p_data, v_name, coalesce(e.pay_method, 'transfer') = 'cash');
   if c ? 'error' then return jsonb_build_object('ok', false, 'error', c->>'error'); end if;
   insert into public.people(national_id, name, nickname, phone, email, birth_date, birth_raw, address, bank_code, bank_branch, bank_account_name, bank_account,
     password_hash, profile_source, consent_at)
@@ -2662,7 +2683,7 @@ begin
   if v_pid is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
   select * into v from public.people where id = v_pid;
   if public.recruit_need_line() and v.line_user_id is null then return jsonb_build_object('ok', false, 'error', 'need_line'); end if;
-  c := public.payroll_clean_profile(p_data, v.name);
+  c := public.payroll_clean_profile(p_data, v.name, not public.person_needs_bank(v_pid));
   if c ? 'error' then return jsonb_build_object('ok', false, 'error', c->>'error'); end if;
   if v.bank_account is distinct from c->>'bank_account' or v.bank_code is distinct from c->>'bank_code' then
     insert into public.data_issues(person_id, severity, code, detail) values (v_pid, 'warn', 'bank_changed', '本人於 ' || to_char(now() at time zone 'Asia/Taipei', 'YYYY-MM-DD') || ' 更改了匯款帳戶，請核對存摺影本');
@@ -2703,14 +2724,46 @@ AS $function$
 $function$
 ;
 
+-- 活動發薪方式：transfer（轉帳，需匯款帳戶與存摺封面）／cash（現金，不需要）
+alter table public.events add column if not exists pay_method text not null default 'transfer';
+alter table public.events drop constraint if exists events_pay_method_check;
+alter table public.events add constraint events_pay_method_check check (pay_method in ('transfer', 'cash'));
+
+-- 是否需要匯款帳戶與存摺：有報名轉帳發薪的活動，或有未作廢的轉帳薪資單
+CREATE OR REPLACE FUNCTION public.person_needs_bank(p_person uuid)
+ RETURNS boolean
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+  select exists (select 1 from public.applications a join public.events e on e.id = a.event_id
+                 where a.person_id = p_person and a.status = 'active' and e.pay_method = 'transfer')
+      or exists (select 1 from public.payslips s where s.person_id = p_person and s.status <> 'void' and s.pay_method = 'transfer');
+$function$
+;
+revoke all on function public.person_needs_bank(uuid) from public, anon, authenticated;
+
+CREATE OR REPLACE FUNCTION public.person_missing_docs(p_person uuid, p_need_bank boolean)
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+  -- 存摺封面只有需要匯款時才算缺
+  select coalesce(jsonb_agg(k order by o), '[]'::jsonb) from unnest(array['id_front','id_back','bankbook']) with ordinality t(k, o)
+  where (t.k <> 'bankbook' or p_need_bank)
+    and not exists (select 1 from public.people_documents d where d.person_id = p_person and d.kind = t.k);
+$function$
+;
+revoke all on function public.person_missing_docs(uuid, boolean) from public, anon, authenticated;
+
 CREATE OR REPLACE FUNCTION public.person_missing_docs(p_person uuid)
  RETURNS jsonb
  LANGUAGE sql
  STABLE SECURITY DEFINER
  SET search_path TO ''
 AS $function$
-  select coalesce(jsonb_agg(k order by o), '[]'::jsonb) from unnest(array['id_front','id_back','bankbook']) with ordinality t(k, o)
-  where not exists (select 1 from public.people_documents d where d.person_id = p_person and d.kind = t.k);
+  select public.person_missing_docs(p_person, public.person_needs_bank(p_person));
 $function$
 ;
 
@@ -4670,3 +4723,19 @@ revoke all on function public.line_login_verified(text, text, text) from public,
 grant execute on function public.line_login_verified(text, text, text) to service_role;
 revoke all on function public.payroll_line_login_finish(text, text) from public;
 grant execute on function public.payroll_line_login_finish(text, text) to anon, authenticated, service_role;
+
+-- 現金發薪的活動：新產生的薪資單預設為現金
+CREATE OR REPLACE FUNCTION public.trg_payslip_event_pay_method()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+begin
+  if new.pay_method = 'transfer' and exists (select 1 from public.events e where e.id = new.event_id and e.pay_method = 'cash') then new.pay_method := 'cash'; end if;
+  return new;
+end $function$
+;
+revoke all on function public.trg_payslip_event_pay_method() from public, anon, authenticated;
+drop trigger if exists payslip_event_pay_method on public.payslips;
+create trigger payslip_event_pay_method before insert on public.payslips for each row execute function public.trg_payslip_event_pay_method();

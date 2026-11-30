@@ -508,16 +508,16 @@ function viewPassword() {
 }
 
 const PERR = { bad_phone: '手機號碼請填 09 開頭的 10 碼。', bad_address: '請填完整的戶籍地址（含鄰里）。', bad_email: 'Email 格式不正確。', need_line: '請先綁定 LINE 再儲存（在下方「LINE 通知」）。', no_email: '請填寫 Email，錄取通知會寄到這裡。', bad_bank_code: '銀行代碼是 3 個數字，例如 822。', bad_bank_account: '銀行帳號請只填數字（6 到 16 碼）。', payee_not_self: '戶名必須和本人姓名相同，薪資依法只能匯入本人帳戶。', bad_national_id: '身分證字號不正確，請再檢查一次。', bad_name: '請填寫姓名。', bad_birth: '請選擇正確的生日。', too_young: '未滿 15 歲依法不得受僱。', exists: '這個身分證字號已經有資料了，請直接登入。', no_consent: '請勾選同意聲明。', bad_join: '報名連結已失效，請向活動負責人索取新的連結。', bad_ticket: 'Email 驗證已過期，請重新取得驗證碼。', ticket_mismatch: '身分證字號要和驗證 Email 時填的一樣。' };
-const profileFields = (p, withName) => `
+const profileFields = (p, withName, bankOpt) => `
   <label for="ph">手機</label><input id="ph" type="tel" inputmode="numeric" maxlength="10" value="${esc(p.phone || '')}" placeholder="0912345678" required>
   <label for="em">Email（${state.reqEmail === false ? '選填' : '必填，錄取通知會寄到這裡'}）</label><input id="em" type="email" ${state.reqEmail === false ? '' : 'required'} autocomplete="email" value="${esc(p.email || '')}">
   <label for="ad">戶籍地址（需與身分證相同，含鄰里）</label><input id="ad" type="text" value="${esc(p.address || '')}" required>
-  <h2>薪資匯款帳戶（須為本人帳戶）</h2>
+  <h2>薪資匯款帳戶（須為本人帳戶）</h2>${bankOpt ? '<p class="hint" style="margin-top:-4px">只參加現金發薪的活動可以先不填；之後報名轉帳發薪的活動時再補。</p>' : ''}
   <label for="bk" style="margin-top:0">銀行</label><select id="bk"><option value="">選擇銀行（找不到就直接填下面的代碼）</option>${BANKS.map(([c, n]) => `<option value="${c}" ${c === p.bank_code ? 'selected' : ''}>${c} ${n}</option>`).join('')}</select>
-  <label for="bc">銀行代碼（3 碼）</label><input id="bc" type="text" inputmode="numeric" maxlength="3" value="${esc(p.bank_code || '')}" placeholder="選了銀行會自動帶入，例如 822" required>
+  <label for="bc">銀行代碼（3 碼）</label><input id="bc" type="text" inputmode="numeric" maxlength="3" value="${esc(p.bank_code || '')}" placeholder="選了銀行會自動帶入，例如 822" ${bankOpt ? '' : 'required'}>
   <label for="bb">分行名稱</label><input id="bb" type="text" value="${esc(p.bank_branch || '')}" placeholder="例如 中和分行">
-  ${withName ? '' : '<label for="bn">戶名</label><input id="bn" type="text" value="' + esc(p.bank_account_name || p.name || '') + '" required>'}
-  <label for="ba">銀行帳號</label><input id="ba" type="text" inputmode="numeric" maxlength="20" value="${esc(p.bank_account || '')}" required>`;
+  ${withName ? '' : '<label for="bn">戶名</label><input id="bn" type="text" value="' + esc(p.bank_account_name || p.name || '') + '" ' + (bankOpt ? '' : 'required') + '>'}
+  <label for="ba">銀行帳號</label><input id="ba" type="text" inputmode="numeric" maxlength="20" value="${esc(p.bank_account || '')}" ${bankOpt ? '' : 'required'}>`;
 const readProfile = name => ({ phone: document.getElementById('ph').value, email: document.getElementById('em').value, address: document.getElementById('ad').value, bank_code: document.getElementById('bc').value, bank_branch: document.getElementById('bb').value, bank_account_name: name || document.getElementById('bn').value, bank_account: document.getElementById('ba').value });
 
 async function viewRegister() {
@@ -528,18 +528,20 @@ async function viewRegister() {
   if (su) info = { ok: true, event: '新人建檔（Email 已驗證）' };
   else { try { info = await rpc('payroll_join_info', { p_join: state.join }); } catch (err) { info = { ok: false }; } }
   if (!info.ok) { saveJoin(null); return viewLogin(PERR.bad_join); }
+  // 現金發薪的活動：匯款帳戶與存摺封面可以先不給
+  const cash = info.pay_method === 'cash'; state.joinPay = su ? null : info.pay_method;
   app.innerHTML = brand + `
     <p class="sub">${esc(info.event)}</p>
     <h1>填寫基本資料</h1>
     <p class="sub">只需要填一次，之後每場活動都不用重填。</p>
     <div class="card pad" style="margin-top:16px"><b>開始前先準備好</b>
-      <ol style="margin:8px 0 0;padding-left:20px;line-height:1.8"><li>身分證（填字號、戶籍地址）</li><li>本人的銀行存摺或帳戶資料（銀行、分行、帳號）</li><li>手機相機：下一步要拍 3 張照片上傳——身分證正面、身分證反面、存摺封面</li></ol>
+      <ol style="margin:8px 0 0;padding-left:20px;line-height:1.8"><li>身分證（填字號、戶籍地址）</li>${cash ? '<li>手機相機：下一步要拍 2 張照片上傳——身分證正面、身分證反面（這場活動發現金，不需要存摺）</li>' : '<li>本人的銀行存摺或帳戶資料（銀行、分行、帳號）</li><li>手機相機：下一步要拍 3 張照片上傳——身分證正面、身分證反面、存摺封面</li>'}</ol>
       <p class="sub" style="margin:8px 0 0">證件照片是辦勞健保與發薪核對用，沒上傳完整就看不到薪資單。</p></div>
     <form id="f" class="card pad" style="margin-top:16px" autocomplete="on">
       <label for="nm" style="margin-top:0">姓名（與身分證相同）</label><input id="nm" type="text" autocomplete="name" required>
       <label for="nid">身分證字號</label><input id="nid" type="text" maxlength="14" autocapitalize="characters" spellcheck="false" required ${su ? 'readonly value="' + esc(su.nid) + '"' : ''}>
       <label for="bd">生日</label><input id="bd" type="date" required>
-      ${profileFields({}, true)}
+      ${profileFields({}, true, cash)}
       <p class="hint">戶名會自動使用你的姓名。</p>
       <label class="check"><input id="ok" type="checkbox" required><span>我同意沃克思為了發放薪資、辦理勞工保險與就業保險加退保、所得稅扣繳申報，以及依勞動法令保存紀錄，蒐集、處理並使用以上資料與之後上傳的證件影本。資料依法保存 5 年，我可以隨時登入查閱與更正。</span></label>
       <div id="m"></div>
@@ -659,8 +661,8 @@ async function uploadDoc(kind, file) {
   const c = await fnCall({ action: 'confirm', token: state.token, kind, path: a.path });
   if (!c.ok) throw new Error('上傳後確認失敗，請再試一次。');
 }
-function docsBlock(documents) {
-  return '<div class="card pad" style="padding-top:4px;padding-bottom:4px">' + DOCS.map(([k, t]) => `<div class="doc"><div><div>${t}</div><div class="st ${documents[k] ? 'ok' : ''}" id="st-${k}">${documents[k] ? '已上傳（' + esc(new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(new Date(documents[k])).replace(/-/g, '/')) + '）' : '尚未上傳'}</div></div><label class="filebtn">${documents[k] ? '重新上傳' : '選擇檔案'}<input type="file" accept="image/*,application/pdf" data-doc="${k}"></label></div>`).join('') + '</div>';
+function docsBlock(documents, bankOpt) {
+  return '<div class="card pad" style="padding-top:4px;padding-bottom:4px">' + DOCS.map(([k, t]) => `<div class="doc"><div><div>${t}${bankOpt && k === 'bankbook' ? '<span class="sub">（選填，轉帳發薪的活動才需要）</span>' : ''}</div><div class="st ${documents[k] ? 'ok' : ''}" id="st-${k}">${documents[k] ? '已上傳（' + esc(new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(new Date(documents[k])).replace(/-/g, '/')) + '）' : '尚未上傳'}</div></div><label class="filebtn">${documents[k] ? '重新上傳' : '選擇檔案'}<input type="file" accept="image/*,application/pdf" data-doc="${k}"></label></div>`).join('') + '</div>';
 }
 // 設定要求綁 LINE 而本人還沒綁：證件先鎖住，綁好後畫面自動重新整理
 function lockDocsForLine() { app.querySelectorAll('input[data-doc]').forEach(i => { i.disabled = true; if (i.parentElement) i.parentElement.classList.add('off'); }); }
@@ -675,23 +677,26 @@ function bindDocs(after) {
 }
 async function viewDocs(message) {
   document.title = '上傳證件｜沃克思';
-  let lineGate = false;
-  try { const pr = await rpc('payroll_profile', { p_token: state.token }); if (pr.ok) { lineGate = pr.profile.require_line && !pr.profile.linked; state.reqEmail = pr.profile.require_email !== false; } } catch (e) {}
+  let lineGate = false, needBank = true;
+  try { const pr = await rpc('payroll_profile', { p_token: state.token }); if (pr.ok) { lineGate = pr.profile.require_line && !pr.profile.linked; state.reqEmail = pr.profile.require_email !== false; needBank = pr.profile.need_bank !== false; } } catch (e) {}
+  // 從報名連結來：依這場活動的發薪方式；其他情況依本人是否有轉帳發薪的活動
+  if (state.join && state.joinPay) needBank = state.joinPay !== 'cash';
+  const need = DOCS.filter(([k]) => needBank || k !== 'bankbook');
   state.onLinked = lineGate ? () => viewDocs('LINE 已綁定，請繼續上傳證件。') : null; state.lineTo = 'docs';
   app.innerHTML = brand + `<h1>上傳證件影本</h1>
     <p class="sub">加保勞保和匯款需要核對。照片只有你本人和沃克思的管理人員看得到。</p>
     ${message ? '<div class="msg ok">' + esc(message) + '</div>' : ''}
     ${lineGate ? '<h2>先綁定 LINE</h2><div class="msg warn">綁定 LINE 後才能上傳證件。錄取、上班提醒和薪資單都會用 LINE 通知你。</div><div class="card pad" id="linebox"><p class="sub">載入中…</p></div>' : ''}
-    <h2>請拍照或選擇檔案（三項都必填）</h2>${docsBlock({})}
+    <h2>請拍照或選擇檔案（${needBank ? '三項都必填' : '身分證正反面必填'}）</h2>${docsBlock({}, !needBank)}
     <div id="dm"></div>
     <button class="btn" id="done">完成，繼續報名</button>
-    <p class="foot">存摺請拍封面（有戶名與帳號的那一頁），不要拍提款卡或信用卡。三項都上傳後才能報名班次。</p>`;
+    <p class="foot">存摺請拍封面（有戶名與帳號的那一頁），不要拍提款卡或信用卡。${needBank ? '三項都上傳後才能報名班次。' : '身分證正反面上傳後就能報名現金發薪的班次。'}</p>`;
   const got = new Set();
   bindDocs(k => { got.add(k); document.getElementById('dm').innerHTML = ''; });
   if (lineGate) { lockDocsForLine(); renderLine(); }
   document.getElementById('done').addEventListener('click', () => {
-    const left = DOCS.filter(([k]) => !got.has(k)).map(([, t]) => t);
-    if (left.length) { document.getElementById('dm').innerHTML = '<div class="msg err">還沒上傳：' + esc(left.join('、')) + '。三項都上傳後才能報名。</div>'; return; }
+    const left = need.filter(([k]) => !got.has(k)).map(([, t]) => t);
+    if (left.length) { document.getElementById('dm').innerHTML = '<div class="msg err">還沒上傳：' + esc(left.join('、')) + '。都上傳後才能報名。</div>'; return; }
     state.ticket ? viewCheckin() : state.join ? viewRecruit() : viewList();
   });
 }
@@ -713,10 +718,10 @@ async function viewProfile(message, focusLine, gate) {
     ${gate ? '<div class="msg warn">查看薪資前，請先補齊：' + esc(gateItems(gate).join('、')) + '。補好後按最下方「查看我的薪資」。</div>' : ''}
     ${lineGate ? '<div class="msg warn">請先在下方「LINE 通知」綁定 LINE，才能儲存資料和上傳證件。錄取、上班提醒和薪資單都會用 LINE 通知你。</div>' : ''}
     <form id="f" class="card pad" style="margin-top:18px">
-      <div style="margin-top:-16px"></div>${profileFields(p, false)}
+      <div style="margin-top:-16px"></div>${profileFields(p, false, p.need_bank === false)}
       <div id="m"></div><button class="btn" id="go">儲存</button>
     </form>
-    <h2>證件影本</h2>${docsBlock(p.documents || {})}
+    <h2>證件影本</h2>${docsBlock(p.documents || {}, p.need_bank === false)}
     <h2 id="lineh">LINE 通知</h2><div class="card pad" id="linebox"><p class="sub">載入中…</p></div>
     ${gate ? '<button class="btn" id="seepay">查看我的薪資</button>' : ''}
     <button class="btn ghost" id="cp">更改密碼</button>
@@ -762,7 +767,7 @@ async function viewRecruit(message) {
   let mine = null, hasPhoto = false, docs = {}, missingDocs = [], linked = false;
   if (state.token) {
     const r = await rpc('payroll_my_application', { p_token: state.token, p_join: state.join });
-    if (!r.ok) { saveToken(null); } else { mine = r.application; hasPhoto = r.has_photo; docs = r.documents || {}; missingDocs = r.missing_docs || []; linked = r.linked; }
+    if (!r.ok) { saveToken(null); } else { mine = r.application; hasPhoto = r.has_photo; docs = r.documents || {}; missingDocs = r.missing_docs || []; linked = r.linked; state.joinPay = r.pay_method || null; }
   }
   const my = (mine && mine.shifts) || {}, ans = (mine && mine.answers) || {};
   const days = {}; pub.shifts.forEach(s => (days[s.work_date] = days[s.work_date] || []).push(s));
@@ -797,7 +802,7 @@ async function viewRecruit(message) {
   app.innerHTML = brand + head + `
     ${ev.recruiting ? '' : '<div class="msg warn">這場活動目前不開放報名，以下是你的報名結果。</div>'}
     ${ev.recruiting && allFull && !mine ? '<div class="msg warn">這場活動的班次都已額滿，目前不收新報名。</div>' : ''}
-    ${missingDocs.length && ev.recruiting ? '<div class="msg warn">還缺：' + esc(missingDocs.map(k => ({ id_front: '身分證正面', id_back: '身分證反面', bankbook: '存摺封面' })[k] || k).join('、')) + '。三項證件都上傳後才能報名，<a href="#docs">到下方上傳</a>。</div>' : ''}
+    ${missingDocs.length && ev.recruiting ? '<div class="msg warn">還缺：' + esc(missingDocs.map(k => ({ id_front: '身分證正面', id_back: '身分證反面', bankbook: '存摺封面' })[k] || k).join('、')) + '。證件都上傳後才能報名，<a href="#docs">到下方上傳</a>。</div>' : ''}
     ${pub.require_line && !linked && ev.recruiting ? '<h2>先綁定 LINE</h2><div class="msg warn">這場活動要先綁定 LINE 才能報名，錄取和上班時間會用 LINE 通知你。</div><div class="card pad" id="linebox"><p class="sub">載入中…</p></div>' : ''}
     <form id="f">
       ${mode === 'pool' ? '<h2>班次</h2>' + ((mine && (mine.shift_list || []).some(s => s.status === 'accepted'))
@@ -818,7 +823,7 @@ async function viewRecruit(message) {
         ? `<select id="q_${esc(q.id)}" data-q="${esc(q.id)}"><option value="">請選擇</option>${(q.options || []).map(o => `<option ${ans[q.id] === o ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`
         : `<input id="q_${esc(q.id)}" type="text" data-q="${esc(q.id)}" value="${esc(ans[q.id] || '')}">`)).join('') + '</div>' : ''}
       ${form.experience ? `<h2>相關經驗</h2><textarea id="exp" style="width:100%;min-height:96px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;font-size:16px" placeholder="曾擔任過的活動、品牌與工作內容">${esc((mine && mine.experience) || '')}</textarea>` : ''}
-      ${missingDocs.length && ev.recruiting ? '<h2 id="docs">證件影本（必填）</h2><div class="msg warn">報名前要先上傳身分證正反面和存摺封面，資料只有你本人和沃克思的管理人員看得到。</div>' + docsBlock(docs) : ''}
+      ${missingDocs.length && ev.recruiting ? '<h2 id="docs">證件影本（必填）</h2><div class="msg warn">報名前要先上傳' + (state.joinPay === 'cash' ? '身分證正反面（這場活動發現金，不需要存摺）' : '身分證正反面和存摺封面') + '，資料只有你本人和沃克思的管理人員看得到。</div>' + docsBlock(docs, state.joinPay === 'cash') : ''}
       ${form.photo ? `<h2>個人照片</h2><div class="card pad" style="padding-top:4px;padding-bottom:4px"><div class="doc"><div><div>清楚的半身生活照</div><div class="st ${hasPhoto ? 'ok' : ''}" id="st-photo">${hasPhoto ? '已上傳' : '尚未上傳'}</div></div><label class="filebtn">${hasPhoto ? '重新上傳' : '選擇照片'}<input type="file" accept="image/*" data-doc="photo"></label></div></div>` : ''}
       ${ev.recruiting ? `<h2>勞動契約</h2><div class="card pad contract" id="ctext">${mode === 'pool' ? '活動負責人排好班後，會依你被排入的班次產生勞動契約，到時再請你登入確認。' : '選好' + (isPlan ? '方案' : '班次') + '後，這裡會顯示依你的班次產生的勞動契約。'}</div>
         ${mode === 'pool' ? '' : '<label class="check"><input type="checkbox" id="cok" disabled><span>我已閱讀並同意以上勞動契約。錄取的班次和這裡一樣就直接生效；只錄取部分或班次有變動時，會再請你確認。</span></label>'}

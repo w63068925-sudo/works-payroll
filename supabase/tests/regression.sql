@@ -1070,5 +1070,33 @@ begin
     end loop;
   end;
 
-  if fails = '' then raise exception 'PASS 全部 53 組測試通過'; else raise exception 'FAIL%', fails; end if;
+  -- 54：活動發薪方式：現金活動不需要匯款帳戶與存摺封面；新薪資單預設現金；沒有活動薪資權限不能改發薪方式
+  declare e54 uuid; p54 uuid; r54 jsonb; c54 jsonb; stok54 text := encode(extensions.gen_random_bytes(16), 'hex');
+  begin
+    r54 := public.admin_create_event(atok, jsonb_build_object('name', '回歸54現金', 'start_date', v_today + 40, 'pay_method', 'cash'));
+    e54 := (r54->>'id')::uuid;
+    if (select pay_method from public.events where id = e54) <> 'cash' then fails := fails || ' [54a create cash]'; end if;
+    if public.admin_create_event(atok, jsonb_build_object('name', '回歸54錯', 'start_date', v_today + 40, 'pay_method', 'cheque'))->>'error' is distinct from 'bad_pay_method' then fails := fails || ' [54b bad method]'; end if;
+    insert into public.people(national_id, name, birth_date, profile_source) values ('Z999990541', '測試五四', '2000-01-01', 'test') returning id into p54;
+    insert into public.people_documents(person_id, kind, path) values (p54, 'id_front', p54 || '/id_front-1.jpg'), (p54, 'id_back', p54 || '/id_back-1.jpg');
+    if public.person_missing_docs(p54, false) <> '[]'::jsonb or public.person_missing_docs(p54, true) <> '["bankbook"]'::jsonb then fails := fails || ' [54c missing docs]'; end if;
+    insert into public.payslips(person_id, event_id, gross, net, deductions, status) values (p54, e54, 100, 100, 0, 'published');
+    if (select pay_method from public.payslips where person_id = p54 and event_id = e54) <> 'cash' then fails := fails || ' [54d slip cash]'; end if;
+    if public.person_needs_bank(p54) or public.person_incomplete(p54) is not null then fails := fails || ' [54e cash only complete]'; end if;
+    c54 := public.payroll_clean_profile(jsonb_build_object('phone', '0912345678', 'address', '台北市中正區某某里1鄰測試路1號', 'email', 'a@b.co'), '測試五四', true);
+    if c54 ? 'error' or c54->>'bank_account' is not null then fails := fails || ' [54f optional bank]'; end if;
+    if public.payroll_clean_profile(jsonb_build_object('phone', '0912345678', 'address', '台北市中正區某某里1鄰測試路1號', 'email', 'a@b.co', 'bank_code', '822'), '測試五四', true)->>'error' is distinct from 'bad_bank_account'
+       or public.payroll_clean_profile(jsonb_build_object('phone', '0912345678', 'address', '台北市中正區某某里1鄰測試路1號', 'email', 'a@b.co'), '測試五四')->>'error' is distinct from 'bad_bank_code' then fails := fails || ' [54g bank still checked]'; end if;
+    update public.payslips set pay_method = 'transfer' where person_id = p54 and event_id = e54;
+    if not public.person_needs_bank(p54) or (public.person_incomplete(p54)->>'bank')::boolean is not true then fails := fails || ' [54h transfer needs bank]'; end if;
+    insert into public.admins(username, password_hash, role_id) values ('regression-sup54', 'x', (select id from public.admin_roles where name = '督導'));
+    insert into public.admin_sessions(token_hash, admin_id, expires_at) select encode(extensions.digest(stok54, 'sha256'), 'hex'), id, now() + interval '1 hour' from public.admins where username = 'regression-sup54';
+    perform public.admin_update_event(stok54, e54, jsonb_build_object('pay_method', 'transfer'));
+    if (select pay_method from public.events where id = e54) <> 'cash' then fails := fails || ' [54i sup cannot change]'; end if;
+    perform public.admin_update_event(atok, e54, jsonb_build_object('pay_method', 'transfer'));
+    if (select pay_method from public.events where id = e54) <> 'transfer' then fails := fails || ' [54j admin change]'; end if;
+    if has_function_privilege('anon', 'public.person_needs_bank(uuid)', 'execute') or has_function_privilege('anon', 'public.payroll_clean_profile(jsonb,text,boolean)', 'execute') then fails := fails || ' [54k grants]'; end if;
+  end;
+
+  if fails = '' then raise exception 'PASS 全部 54 組測試通過'; else raise exception 'FAIL%', fails; end if;
 end $$;
