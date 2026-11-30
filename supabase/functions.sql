@@ -596,6 +596,8 @@ begin
     'events', coalesce((select jsonb_agg(x order by (x->>'start_date') desc nulls last) from (
       select jsonb_build_object('id', e.id, 'name', e.name, 'start_date', e.start_date, 'end_date', e.end_date,
         'pay_date', e.pay_date, 'pay_within_days', e.pay_within_days, 'closed_at', e.closed_at, 'archived_at', e.archived_at, 'recruiting', e.recruiting,
+        'overnight_live', exists (select 1 from public.shifts z where z.event_id = e.id and z.work_date = (now() at time zone 'Asia/Taipei')::date - 1
+          and z.end_time <= z.start_time and z.work_date + z.end_time + interval '1 day' > now() at time zone 'Asia/Taipei'),
         'total', count(s.id), 'draft', count(s.id) filter (where s.status = 'draft'),
         'published', count(s.id) filter (where s.status = 'published'), 'void', count(s.id) filter (where s.status = 'void'),
         'net_sum', coalesce(sum(s.net) filter (where s.status <> 'void'), 0),

@@ -1050,5 +1050,16 @@ begin
      or public.payee_is_self('王小明', '王小明-') or public.payee_is_self('王小明', '王小明 MOM') or public.payee_is_self('王小明', '王小明 MOM DAD AUNT UNCLE BOB') then fails := fails || ' [52b strict]'; end if;
   if has_function_privilege('anon', 'public.payee_is_self(text,text)', 'execute') or has_function_privilege('authenticated', 'public.payee_is_self(text,text)', 'execute') then fails := fails || ' [52c grants]'; end if;
 
-  if fails = '' then raise exception 'PASS 全部 52 組測試通過'; else raise exception 'FAIL%', fails; end if;
+  -- 53：今日現場只留昨天「還沒下班的跨夜班」的活動；昨天結束的白天班活動不算
+  declare e53a uuid; e53b uuid; d53 date := (now() at time zone 'Asia/Taipei')::date - 1; ov53 jsonb;
+  begin
+    insert into public.events(employer_id, name, start_date, end_date) select id, '回歸53白天', d53 - 1, d53 from public.employers order by created_at limit 1 returning id into e53a;
+    insert into public.events(employer_id, name, start_date, end_date) select id, '回歸53跨夜', d53, d53 from public.employers order by created_at limit 1 returning id into e53b;
+    insert into public.shifts(event_id, work_date, start_time, end_time, headcount) values (e53a, d53, '10:00', '18:00', 1), (e53b, d53, '23:59', '23:58', 1);
+    ov53 := public.admin_overview(atok);
+    if (select (x->>'overnight_live')::boolean from jsonb_array_elements(ov53->'events') x where x->>'id' = e53a::text) is not false then fails := fails || ' [53a day shift not live]'; end if;
+    if (select (x->>'overnight_live')::boolean from jsonb_array_elements(ov53->'events') x where x->>'id' = e53b::text) is not true then fails := fails || ' [53b overnight live]'; end if;
+  end;
+
+  if fails = '' then raise exception 'PASS 全部 53 組測試通過'; else raise exception 'FAIL%', fails; end if;
 end $$;
