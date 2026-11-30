@@ -342,6 +342,8 @@ begin
       'accepted_shifts', (select count(*) from public.application_shifts x join public.applications ap on ap.id = x.application_id where ap.event_id = p_event and ap.person_id = p.id and x.status = 'accepted'),
       'today_shift', (select to_char(sh.start_time, 'HH24:MI') || '–' || to_char(sh.end_time, 'HH24:MI') from public.application_shifts x join public.applications ap on ap.id = x.application_id
                       join public.shifts sh on sh.id = x.shift_id where ap.event_id = p_event and ap.person_id = p.id and x.status = 'accepted' and sh.work_date = v_today order by sh.start_time limit 1),
+      'yesterday_shift', (select to_char(sh.start_time, 'HH24:MI') || '–' || to_char(sh.end_time, 'HH24:MI') from public.application_shifts x join public.applications ap on ap.id = x.application_id
+                      join public.shifts sh on sh.id = x.shift_id where ap.event_id = p_event and ap.person_id = p.id and x.status = 'accepted' and sh.work_date = v_today - 1 order by sh.start_time limit 1),
       'contract', (select ap.contract_accepted_at from public.applications ap where ap.event_id = p_event and ap.person_id = p.id),
       'slip', (select jsonb_build_object('id', s.id, 'status', s.status, 'relation', s.relation, 'role', s.role, 'net', s.net)
                from public.payslips s where s.event_id = p_event and s.person_id = p.id and s.status <> 'void' order by s.generated desc limit 1)
@@ -4422,10 +4424,10 @@ $function$
 create or replace function public.event_live_window(p_event uuid) returns boolean
  language sql stable security definer set search_path to ''
 as $function$
-  -- 今日現場保留期：昨天或今天的班次（含跨夜班），下班後 6 小時內仍算在今日現場
+  -- 今日現場保留期：昨天或今天的班次（含跨夜班），下班後 6 小時內（含剛好滿 6 小時）仍算在今日現場
   select exists (select 1 from public.shifts s, (select now() at time zone 'Asia/Taipei' n) t
     where s.event_id = p_event and s.work_date between t.n::date - 1 and t.n::date
-      and s.work_date + s.end_time + case when s.end_time <= s.start_time then interval '1 day' else interval '0' end > t.n - interval '6 hours')
+      and s.work_date + s.end_time + case when s.end_time <= s.start_time then interval '1 day' else interval '0' end >= t.n - interval '6 hours')
 $function$;
 revoke all on function public.event_live_window(uuid) from public, anon, authenticated;
 

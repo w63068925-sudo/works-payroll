@@ -1214,9 +1214,11 @@ async function viewToday(pick) {
   // 活動已在昨天結束、還在下班後保留期內：顯示昨天的出勤，讓現場看得到誰已簽退
   const t = today(), past = (e.end_date || e.start_date) < t, rows = att.rows.filter(r => r.work_date === t || (past && r.work_date === addDays(t, -1)) || (r.clock_in && !r.clock_out));
   const working = rows.filter(r => r.clock_in && !r.clock_out), done = rows.filter(r => r.clock_out);
-  const seen = new Set(rows.map(r => r.person_id));
-  const notYet = st.has_shifts ? st.staff.filter(p => p.today_shift && !seen.has(p.person_id)) : st.staff.filter(p => !seen.has(p.person_id) && (!p.staff || p.staff.relation !== 'contract'));
-  const shiftOf = {}; st.staff.forEach(p => { shiftOf[p.person_id] = p.today_shift; });
+  // 保留期內（活動已結束）：班次與「尚未簽到」都看昨天的；昨天的列標日期，避免看成今天
+  const seen = new Set(rows.map(r => r.person_id)), shiftKey = past ? 'yesterday_shift' : 'today_shift';
+  const notYet = st.has_shifts ? st.staff.filter(p => p[shiftKey] && !seen.has(p.person_id)) : st.staff.filter(p => !seen.has(p.person_id) && (!p.staff || p.staff.relation !== 'contract'));
+  const shiftOf = {}; st.staff.forEach(p => { shiftOf[p.person_id] = p[shiftKey]; });
+  const dayTag = r => r.work_date !== t ? ' <span class="badge">' + esc(md(r.work_date)) + '</span>' : '';
   const list = (title, items, fn) => `<h2>${title}（${items.length}）</h2><div class="card">${items.length ? '<table>' + items.map(fn).join('') + '</table>' : '<p class="empty" style="padding:18px">—</p>'}</div>`;
   shell('today', `
     <div class="head"><div><h1>今日現場</h1><p class="sub">${esc(d(t))}　每 30 秒自動更新</p></div><a class="btn ghost" style="display:inline-flex;align-items:center;text-decoration:none" href="#/events/${esc(e.id)}/att">到出勤明細</a></div>
@@ -1226,10 +1228,10 @@ async function viewToday(pick) {
         <p class="sub" style="margin-top:10px">每分鐘自動更換</p><button class="btn block" id="full" style="margin-top:12px">全螢幕顯示</button></div>
       <div>
         <div class="stats"><div class="card stat"><div class="k">上班中</div><div class="v">${working.length}</div></div><div class="card stat"><div class="k">已簽退</div><div class="v">${done.length}</div></div><div class="card stat"><div class="k">尚未簽到</div><div class="v" style="${notYet.length ? 'color:var(--warn)' : ''}">${notYet.length}</div></div></div>
-        ${list('上班中', working, r => `<tr><td>${esc(r.name)}${st.has_shifts && !shiftOf[r.person_id] ? ' <span class="badge warn">今天沒排班</span>' : ''}</td><td class="r">${esc(hm(r.clock_in))} 簽到${r.work_date !== t ? ' <span class="badge warn">' + esc(md(r.work_date)) + ' 未簽退</span>' : ''}</td></tr>`)}
-        ${list('尚未簽到', notYet, p => `<tr><td>${esc(p.name)}${p.today_shift ? '<div class="dim">班次 ' + esc(p.today_shift) + '</div>' : ''}</td><td class="r"><span class="dim">${esc(p.phone || '')}</span></td></tr>`)}
-        ${list('已簽退', done, r => `<tr><td>${esc(r.name)}</td><td class="r">${esc(hm(r.clock_in))}–${esc(hm(r.clock_out))}　${esc(dur(r.minutes))}</td></tr>`)}
-        <p class="sub" style="margin-top:10px">${st.has_shifts ? '「尚未簽到」是今天有排班、但還沒打卡的人。' : '這場活動沒有開班次，「尚未簽到」列出所有活動人員。'}忘記打卡請到出勤明細補登。</p>
+        ${list('上班中', working, r => `<tr><td>${esc(r.name)}${st.has_shifts && !shiftOf[r.person_id] ? ' <span class="badge warn">' + (past ? '昨天' : '今天') + '沒排班</span>' : ''}</td><td class="r">${esc(hm(r.clock_in))} 簽到${r.work_date !== t ? ' <span class="badge warn">' + esc(md(r.work_date)) + ' 未簽退</span>' : ''}</td></tr>`)}
+        ${list('尚未簽到', notYet, p => `<tr><td>${esc(p.name)}${p[shiftKey] ? '<div class="dim">' + (past ? '昨天班次 ' : '班次 ') + esc(p[shiftKey]) + '</div>' : ''}</td><td class="r"><span class="dim">${esc(p.phone || '')}</span></td></tr>`)}
+        ${list('已簽退', done, r => `<tr><td>${esc(r.name)}${dayTag(r)}</td><td class="r">${esc(hm(r.clock_in))}–${esc(hm(r.clock_out))}　${esc(dur(r.minutes))}</td></tr>`)}
+        <p class="sub" style="margin-top:10px">${past ? '活動已結束，下班後 6 小時內保留在今日現場，名單是昨天的出勤。' : ''}${st.has_shifts ? '「尚未簽到」是' + (past ? '昨天' : '今天') + '有排班、但還沒打卡的人。' : '這場活動沒有開班次，「尚未簽到」列出所有活動人員。'}忘記打卡請到出勤明細補登。</p>
       </div></div>`);
   on('.tab', 'click', (ev, b) => go('#/today/' + b.dataset.id));
   $('full').onclick = () => showQr(e);

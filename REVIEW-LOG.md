@@ -229,3 +229,4 @@
 - 2026-11-30 今日現場顯示昨天已結束的活動：activeEvents 原本保留 end_date >= 昨天的所有活動（為跨夜班），導致白天班活動結束隔天仍顯示。admin_overview_core 每個活動加 overnight_live（昨天的跨夜班 end_time <= start_time 且尚未下班，條件同 admin_event_scope_ok），前端改為今天在活動期間內或 overnight_live。regression 第 53 組。
   - Codex 審查（gpt-6-luna，medium，commit d81d8a6，Zook 帳號約 56k token）：實作與 admin_event_scope_ok 一致無問題；修測試：跨夜班時間改依執行當下動態產生（避免台北 23:58 後失敗），補已下班的跨夜班應為 false，並以只有今日權限的角色比對清單 overnight_live 與存取判斷一致。
 - 2026-11-30 今日現場保留期改為下班後 6 小時（使用者要求，原本下班即消失）：新增 event_live_window（昨天或今天的班次，含跨夜班，下班時間 > 現在 - 6 小時；限內部），admin_event_scope_ok 與 admin_overview_core 共用（overview 欄位改名 shift_window），前端 activeEvents 改用它；活動已在昨天結束時今日現場顯示昨天的出勤。regression 第 53 組改為依現在時間推算的四種情況（下班 7 小時、6 小時 1 分、5 小時、上班中），並比對清單與今日權限存取一致。
+  - Codex 審查（gpt-6-luna，xhigh，commit 8856b63，Zook 帳號約 93k token）：已修保留期內「尚未簽到」只看今天班次（admin_event_staff_core 加 yesterday_shift，前端活動已結束時改用昨天班次）、昨天的已簽退列沒標日期（加日期標籤與說明文字）、剛好滿 6 小時就消失（改 >=，補邊界測試）。不改：上班中列出較早日期未簽退的紀錄是原本設計（標「某日未簽退」提醒補登），保留。
