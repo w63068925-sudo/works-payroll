@@ -146,6 +146,7 @@ button.stat{font:inherit;color:inherit;text-align:left;cursor:pointer;border-bot
 button.stat:hover{background:var(--soft)}
 button.stat.sel{border-bottom-color:var(--ink)}
 .chips{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.ncfm{position:fixed;inset:0;background:rgba(20,20,20,.38);display:flex;align-items:center;justify-content:center;z-index:60;padding:16px}.ncfm-card{max-width:460px;width:100%;box-shadow:0 10px 30px rgba(0,0,0,.18)}
 /* 手機：班次／方案等篩選列改成一行左右滑，避免長名稱斷成多行、標籤掉到下一行；表格裡的標籤可換行，不被切掉 */
 /* 手機：報名名單改成卡片——上排勾選、姓名、契約狀態，下排整列放班次標籤 */
 @media (max-width:640px){.applist thead{display:none}.applist,.applist tbody{display:block}
@@ -294,6 +295,27 @@ function activeEvents() { const t = today(); return (S.ov ? S.ov.events : []).fi
 let APP_VERSION = '';
 fetch('devlog.json', { cache: 'no-store' }).then(r => r.ok ? r.json() : []).then(l => { APP_VERSION = Array.isArray(l) && l[0] && l[0].version ? String(l[0].version) : '';
   document.querySelectorAll('.appver').forEach(x => { x.textContent = APP_VERSION; }); }).catch(() => {});
+// 會發 LINE（或 Email）通知的動作：送出前一定再確認一次，按「確定送出」才執行
+function confirmNotify(title, lines) {
+  return new Promise(res => {
+    const box = document.createElement('div'); box.className = 'ncfm';
+    box.innerHTML = `<div class="ncfm-card card pad" role="dialog" aria-modal="true" aria-label="${esc(title)}"><b style="font-size:16px">${esc(title)}</b>${lines.filter(Boolean).map(l => '<p class="sub" style="margin:8px 0 0">' + esc(l) + '</p>').join('')}
+      <div class="row" style="margin-top:16px;justify-content:flex-end;gap:8px"><button class="btn ghost" data-n="0">取消</button><button class="btn" data-n="1">確定送出</button></div></div>`;
+    document.body.appendChild(box);
+    const back = document.activeElement, btns = [...box.querySelectorAll('[data-n]')];
+    // Esc 取消；Tab 只在兩個按鈕之間切換；關閉後焦點回到原本的按鈕
+    const key = ev => { if (ev.key === 'Escape') done(false);
+      else if (ev.key === 'Tab') { ev.preventDefault(); const i = btns.indexOf(document.activeElement); btns[(i + (ev.shiftKey ? btns.length - 1 : 1)) % btns.length].focus(); } };
+    const done = v => { box.remove(); document.removeEventListener('keydown', key); if (back && back.focus && document.body.contains(back)) back.focus(); res(v); };
+    document.addEventListener('keydown', key);
+    box.addEventListener('click', ev => { const b = ev.target.closest('[data-n]'); if (b) done(b.dataset.n === '1'); else if (ev.target === box) done(false); });
+    box.querySelector('[data-n="0"]').focus();
+  });
+}
+// 會讓已確認的契約失效的修改（名稱、地點、時薪、休息、發薪、班次時間…）：系統會用 LINE 通知那些人重新確認，所以也要先確認
+const confirmedCount = filter => ((S.cache.rc && S.cache.rc.applicants) || []).filter(a => a.contract_accepted_at && (!filter || filter(a))).length;
+const contractNotify = (n, what) => !n ? Promise.resolve(true) : confirmNotify('已確認契約的 ' + n + ' 人要重新確認，確定儲存並通知？',
+  [what + '會寫進勞動契約；儲存後這些人的契約要重新確認，系統會用 LINE 通知他們（沒綁 LINE、有 Email 的依 Email 通知設定改寄信）。']);
 function addDays(s, n) { const x = new Date(s + 'T00:00:00Z'); x.setUTCDate(x.getUTCDate() + n); return x.toISOString().slice(0, 10); }
 function shell(section, html) {
   document.body.classList.remove('indetail');
@@ -514,6 +536,9 @@ async function toggleEditEvent(e, step) {
       <div><label for="efs">開始日</label><input id="efs" type="date" value="${esc(e.start_date || '')}" required></div>
       <div><label for="efe">結束日（單日可留空）</label><input id="efe" type="date" value="${esc(e.end_date && e.end_date !== e.start_date ? e.end_date : '')}"></div></div>
     <label for="efl">工作地點</label><input id="efl" type="text" value="${esc(rc.location || '')}" placeholder="國立成功大學 光復校區">
+    <div class="row" style="gap:12px;flex-wrap:wrap"><div><label for="efmt">集合時間</label><input id="efmt" type="time" value="${esc(rc.meet_time || '')}"></div>
+      <div class="grow" style="min-width:200px"><label for="efmp">集合地點</label><input id="efmp" type="text" maxlength="80" value="${esc(rc.meet_place || '')}" placeholder="例如 南門報到處"></div></div>
+    <p class="sub" style="margin-top:4px">集合時間與地點會附在崗位通知裡，不影響契約。</p>
     <label for="efd">活動說明（顯示在報名頁）</label><textarea id="efd" style="height:90px" placeholder="集合時間、服裝、注意事項">${esc(rc.description || '')}</textarea>
     ${can('event_pay') ? '<div style="margin-top:12px">' + PAYM_HTML('efpm', e.pay_method) + '<p class="sub" style="margin-top:6px">改為現金後，新產生的薪資單會是現金；已產生的薪資單請到「發薪」用「改為現金」調整。</p></div>' : ''}
     <p class="sub" style="margin-top:8px">改名稱或地點時，已確認契約的人需要重新確認。時薪、休息、投保薪資在「出勤」設定，發薪日在「發薪」設定。</p>
@@ -530,11 +555,12 @@ async function toggleEditEvent(e, step) {
     const ns = $('efs').value, ne = $('efe').value;
     if (ns !== (e.start_date || '')) patch.start_date = ns;
     if ((ne || ns) !== (e.end_date || e.start_date || '')) patch.end_date = ne || ns;
+    if ((patch.name !== e.name || patch.pay_method || (rc.location || '') !== $('efl').value.trim()) && !await contractNotify(confirmedCount(), '活動名稱、工作地點、發薪方式')) { $('efsave').disabled = false; return; }
     const r = await rpc('admin_update_event', { p_id: e.id, p_patch: patch });
     if (!r.ok) return err({ bad_name: '請填活動名稱（100 字以內）。', bad_date: '請確認日期，結束日不能早於開始日。', outside_dates: '有 ' + (r.count || '') + ' 筆班次或出勤落在新日期範圍外，請先調整班次再改日期。', pay_before_end: '發薪日早於新的結束日，請先到「發薪」調整發薪日。' }[r.error] || '儲存失敗，請再試一次。');
-    if ((rc.location || '') !== $('efl').value.trim() || (rc.description || '') !== $('efd').value.trim()) {
-      const r2 = await rpc('admin_save_event_info', { p_event: e.id, p_patch: { location: $('efl').value, description: $('efd').value } });
-      if (!r2.ok) return err('名稱與日期已儲存，但地點或說明儲存失敗，請再試一次。');
+    if ((rc.location || '') !== $('efl').value.trim() || (rc.description || '') !== $('efd').value.trim() || (rc.meet_time || '') !== $('efmt').value || (rc.meet_place || '') !== $('efmp').value.trim()) {
+      const r2 = await rpc('admin_save_event_info', { p_event: e.id, p_patch: { location: $('efl').value, description: $('efd').value, meet_time: $('efmt').value, meet_place: $('efmp').value } });
+      if (!r2.ok) return err(r2.error === 'bad_meet_time' ? '名稱與日期已儲存，但集合時間格式不對。' : r2.error === 'meet_place_too_long' ? '名稱與日期已儲存，但集合地點最多 80 字。' : '名稱與日期已儲存，但地點、說明或集合資訊儲存失敗，請再試一次。');
     }
     flash('ok', '活動資料已更新。'); box.innerHTML = ''; box.dataset.k = '';
     refreshEvent(e, step);
@@ -634,14 +660,17 @@ const recruitApps = {
     const report = (r, word) => { const fl = (r.full || []).length, cl = (r.clash || []).length;
       flash(!r.ok ? 'error' : fl || cl || (r.plan || []).length ? 'warn' : 'ok', !r.ok ? '更新失敗。' : '已更新 ' + r.updated + ' ' + (word || '人') + '。' + (fl ? '名額已滿，' + fl + ' 人未' + (S.cache.rc.mode === 'pool' ? '排入' : '錄取') + '。' : '') + (cl ? cl + ' 人已排同時段的其他班次，未重複排入。' : '') + ((r.plan || []).length ? (r.plan || []).length + ' 人是方案報名，要整組錄取，請點上方的方案處理。' : '')); };
     on('[data-dec]', 'click', async (ev, b) => {
+      if (b.dataset.dec === 'accepted' && !await confirmNotify('確定錄取 ' + S.sel.size + ' 人並通知？', ['錄取後會通知本人上班時間，並請他確認勞動契約。', '有綁 LINE 的人約 2 分鐘後會收到 LINE；沒綁 LINE、有 Email 的依 Email 通知設定改寄信。'])) return;
       const r = await rpc('admin_decide', { p_items: [...S.sel].map(app => ({ app, shift: S.filter.rshift })), p_status: b.dataset.dec });
       report(r); S.sel = new Set(); refreshEvent(e, 'staff');
     });
     on('[data-pdec]', 'click', async (ev, b) => {
+      if (b.dataset.pdec === 'accepted' && !await confirmNotify('確定整組錄取 ' + S.sel.size + ' 人並通知？', ['錄取後會通知本人上班時間，並請他確認勞動契約。', '有綁 LINE 的人約 2 分鐘後會收到 LINE；沒綁 LINE、有 Email 的依 Email 通知設定改寄信。'])) return;
       const r = await rpc('admin_decide_plan', { p_apps: [...S.sel], p_status: b.dataset.pdec });
       report(r); S.sel = new Set(); refreshEvent(e, 'staff');
     });
     on('[data-asg]', 'click', async (ev, b) => {
+      if (b.dataset.asg === '1' && !await confirmNotify('確定排入 ' + S.sel.size + ' 人並通知？', ['排入就是錄取，會通知本人上班時間，並請他確認勞動契約。', '有綁 LINE 的人約 2 分鐘後會收到 LINE；沒綁 LINE、有 Email 的依 Email 通知設定改寄信。'])) return;
       const r = await rpc('admin_assign', { p_shift: S.filter.rshift, p_apps: [...S.sel], p_add: b.dataset.asg === '1' });
       report(r, '筆'); S.sel = new Set(); refreshEvent(e, 'staff');
     });
@@ -772,8 +801,8 @@ function attBadge(r, side) {
   return '';
 }
 /* ---------- 崗位：現場分工（入口、收銀…），每天各自安排；只是標記，不影響上班時間、時薪、契約 ---------- */
-const POST_ERR = { bad_name: '崗位名稱要 1–40 字。', bad_date: '請勾選活動期間內的日期。', bad_time: '請填開始與結束時間（不能相同）。', bad_headcount: '人數上限要是 1–999。',
-  too_long: '集合地點最多 80 字、負責人最多 60 字、備註最多 300 字。', duplicate: '同一天已經有同名、同開始時間的崗位。', bad_value: '資料格式不對，請重新整理後再試。', not_found: '找不到這個崗位，可能已被刪除。' };
+const POST_ERR = { bad_name: '崗位名稱要 1–40 字。', bad_shift: '請選這場活動的班次。', bad_leader: '負責人要是這個班次錄取的人。', no_shift: '這個崗位還沒選班次，請先按「修改」選班次。', bad_headcount: '人數上限要是 1–999。',
+  too_long: '備註最多 300 字。', duplicate: '這個班次已經有同名的崗位。', bad_value: '資料格式不對，請重新整理後再試。', not_found: '找不到這個崗位，可能已被刪除。' };
 const postErr = r => {
   if (r.error === 'over') return '人數上限 ' + r.headcount + ' 人，勾了 ' + r.count + ' 人。';
   if (r.error === 'not_accepted') return '這些人當天沒有錄取的班次，不能排：' + (r.names || []).join('、');
@@ -800,16 +829,20 @@ const stepPosts = {
     const bad = P.posts.reduce((a, p) => a + p.people.filter(x => !x.ok).length, 0);
     const contact = x => x.notify_via === 'line' ? 'LINE' : x.notify_via === 'mail' ? 'Email' : '<span class="badge warn">需自行聯絡</span>';
     const F = S.pform, ed = S.pedit && post && S.pedit === post.id;
-    const fields = (v, multi) => `
-      ${multi ? `<label for="pfn">崗位名稱（可一次輸入多個，用逗號、頓號或換行分開）</label><textarea id="pfn" rows="2" placeholder="入口、收銀、A區">${esc(v.names || '')}</textarea>
-        <label>日期（可複選）</label><div class="row" style="flex-wrap:wrap;gap:6px 14px">${days.map(x => `<label style="display:flex;gap:6px;align-items:center;margin:0;font-weight:normal;color:var(--ink)"><input type="checkbox" data-pfd="${esc(x)}" ${(v.dates || [day]).includes(x) ? 'checked' : ''}> ${esc(md(x))}（${'日一二三四五六'[new Date(x + 'T00:00').getDay()]}）</label>`).join('')}</div>`
-      : `<label for="pfn">崗位名稱</label><input id="pfn" type="text" maxlength="40" value="${esc(v.name || '')}">`}
-      <div class="row" style="gap:12px;flex-wrap:wrap"><div><label for="pfs">開始</label><input id="pfs" type="time" value="${esc(v.start || '')}" required></div><div><label for="pfe">結束</label><input id="pfe" type="time" value="${esc(v.end || '')}" required></div>
-        <div><label for="pfh">人數上限（可空白）</label><input id="pfh" type="text" inputmode="numeric" style="width:110px" value="${esc(v.headcount || '')}"></div></div>
-      <div class="row" style="gap:12px;flex-wrap:wrap"><div><label for="pfmt">集合時間</label><input id="pfmt" type="time" value="${esc(v.meet_time || '')}"></div><div class="grow"><label for="pfmp">集合地點</label><input id="pfmp" type="text" maxlength="80" value="${esc(v.meet_place || '')}"></div></div>
-      <label for="pfl">負責人（姓名或電話）</label><input id="pfl" type="text" maxlength="60" value="${esc(v.leader || '')}">
+    const wd = x => '日一二三四五六'[new Date(x + 'T00:00').getDay()];
+    const sLabel = s => s.start + '–' + s.end + (s.end <= s.start ? '（翌日）' : '') + (s.role ? ' ' + s.role : '');
+    const fields = (v, multi) => (multi
+      ? `<label for="pfn">崗位名稱（可一次輸入多個，用逗號、頓號或換行分開）</label><textarea id="pfn" rows="2" placeholder="入口、收銀、A區">${esc(v.names || '')}</textarea>
+        <label>班次（可複選，崗位時段跟著班次）</label>${P.shifts.length ? days.map(x => { const ss = P.shifts.filter(s => s.work_date === x);
+          return ss.length ? `<div style="margin-top:6px"><div class="dim">${esc(md(x))}（${wd(x)}）</div><div class="row" style="flex-wrap:wrap;gap:4px 14px">${ss.map(s => `<label style="display:flex;gap:6px;align-items:center;margin:0;font-weight:normal;color:var(--ink)"><input type="checkbox" data-pfs="${esc(s.id)}" ${(v.shift_ids || []).includes(s.id) ? 'checked' : ''}> ${esc(sLabel(s))}</label>`).join('')}</div></div>` : ''; }).join('')
+          : '<p class="sub">這場活動還沒有班次，請先到「招募 › 班次」開班。</p>'}`
+      : `<label for="pfn">崗位名稱</label><input id="pfn" type="text" maxlength="40" value="${esc(v.name || '')}">
+        <label for="pfsh">班次</label><select id="pfsh">${v.shift_id ? '' : '<option value="" selected>（請選擇班次）</option>'}${P.shifts.map(s => `<option value="${esc(s.id)}" ${s.id === v.shift_id ? 'selected' : ''}>${esc(md(s.work_date) + '（' + wd(s.work_date) + '）' + sLabel(s))}</option>`).join('')}</select>
+        <label for="pfld">負責人（選填，從這個班次錄取的人裡選）</label><select id="pfld"></select>
+        ${v.leader_legacy ? `<p class="sub" style="margin-top:4px">原本填的負責人「${esc(v.leader_legacy)}」不在名單上；選了人才會取代。</p>` : ''}`)
+      + `<label for="pfh">人數上限（可空白）</label><input id="pfh" type="text" inputmode="numeric" style="width:110px" value="${esc(v.headcount || '')}">
       <label for="pfnote">備註（服裝、注意事項）</label><input id="pfnote" type="text" maxlength="300" value="${esc(v.note || '')}">`;
-    const form = F ? `<form id="pform" class="card pad" style="margin-bottom:14px;max-width:760px"><b>批量新增崗位</b><p class="sub" style="margin:4px 0 0">同一組時段與設定，套用到每個名稱、每個勾選的日期。同一天同名同開始時間的會略過。</p>
+    const form = F ? `<form id="pform" class="card pad" style="margin-bottom:14px;max-width:760px"><b>批量新增崗位</b><p class="sub" style="margin:4px 0 0">每個名稱都會建在每個勾選的班次上，時段跟著班次。同一班次已有同名崗位的會略過。集合時間與地點在「編輯活動」設定。</p>
         ${fields(F, true)}<div id="pfm" style="margin-top:10px"></div><div class="row" style="margin-top:12px"><button class="btn">建立</button><button type="button" class="btn ghost" id="pfcancel">取消</button></div></form>` : '';
     const pv = S.postPreview, manual = S.postManual;
     const sendBox = pv ? `<div class="card pad" style="margin-bottom:14px;border-color:var(--ink)"><b>確認發送崗位通知</b>
@@ -831,22 +864,23 @@ const stepPosts = {
     const cards = posts.length ? `<div class="stats" style="grid-template-columns:repeat(auto-fill,minmax(170px,1fr))">
       <button class="card stat ${!post ? 'sel' : ''}" data-pp=""><div class="k">全部</div><div class="v">${posts.length}</div><div class="dim">個崗位，${people.length} 人可排</div></button>
       ${posts.map(p => { const nb = p.people.filter(x => !x.ok).length;
-        return `<button class="card stat ${post && post.id === p.id ? 'sel' : ''}" data-pp="${esc(p.id)}"><div class="k">${esc(postTime(p))}</div><div class="v" style="font-size:18px">${esc(p.name)}</div><div class="dim">已排 ${p.people.length}${p.headcount ? ' / ' + p.headcount : ''} 人${nb ? ' <span class="badge warn">' + nb + ' 需重排</span>' : ''}</div></button>`; }).join('')}</div>`
+        return `<button class="card stat ${post && post.id === p.id ? 'sel' : ''}" data-pp="${esc(p.id)}"><div class="k">${esc(postTime(p))}${p.shift_id ? '' : ' <span class="badge warn">未選班次</span>'}</div><div class="v" style="font-size:18px">${esc(p.name)}</div><div class="dim">已排 ${p.people.length}${p.headcount ? ' / ' + p.headcount : ''} 人${nb ? ' <span class="badge warn">' + nb + ' 需重排</span>' : ''}</div></button>`; }).join('')}</div>`
       : `<div class="card empty">${esc(md(day))} 還沒有崗位。按「批量新增崗位」一次建立多個。</div>`;
     let body = '';
     if (post) {
       const sel = [...asel], dirty = sel.length !== post.people.length || post.people.some(x => !asel.has(x.person_id));
-      const info = [post.meet_time || post.meet_place ? '集合：' + [post.meet_time, post.meet_place].filter(Boolean).join(' ') : '', post.leader ? '負責人：' + post.leader : '', post.note ? '備註：' + post.note : ''].filter(Boolean);
-      body = `<div class="row" style="margin:14px 0 10px;align-items:center"><div class="grow"><b>${esc(post.name)}</b>　${esc(postTime(post))}${info.length ? '<div class="sub">' + info.map(esc).join('　') + '</div>' : ''}</div>
+      const info = [post.leader_name || post.leader_legacy ? '負責人：' + (post.leader_name || post.leader_legacy) : '', post.note ? '備註：' + post.note : ''].filter(Boolean);
+      const shiftPeople = people.filter(x => post.shift_id && (x.shift_ids || []).includes(post.shift_id));
+      body = `<div class="row" style="margin:14px 0 10px;align-items:center"><div class="grow"><b>${esc(post.name)}</b>　${esc(postTime(post))}${post.shift_id ? '' : ' <span class="badge warn">未選班次</span>'}${info.length ? '<div class="sub">' + info.map(esc).join('　') + '</div>' : ''}</div>
           <button class="btn ghost sm" id="pedit">${ed ? '收起修改' : '修改'}</button><button class="btn ghost sm" id="pdel">${S.confirm === 'delpost:' + post.id ? '確定刪除？' : '刪除'}</button></div>
         ${ed ? `<form id="peform" class="card pad" style="margin-bottom:14px;max-width:760px">${fields(post, false)}<div id="pem" style="margin-top:10px"></div><div class="row" style="margin-top:12px"><button class="btn">儲存修改</button></div></form>` : ''}
-        ${people.length ? `<div class="card tablebox"><table><thead><tr><th><input type="checkbox" id="aall" aria-label="全選"></th><th>姓名</th><th>當天班次</th><th>當天其他崗位</th><th>通知方式</th></tr></thead><tbody>
-          ${people.map(x => { const other = postsOfDay(x.person_id).filter(p => p.id !== post.id), mine = post.people.find(y => y.person_id === x.person_id);
+        ${!post.shift_id ? '<div class="card empty">這個崗位還沒選班次（舊資料），請按「修改」選班次後再排人。</div>' : shiftPeople.length ? `<div class="card tablebox"><table><thead><tr><th><input type="checkbox" id="aall" aria-label="全選"></th><th>姓名</th><th>當天班次</th><th>當天其他崗位</th><th>通知方式</th></tr></thead><tbody>
+          ${shiftPeople.map(x => { const other = postsOfDay(x.person_id).filter(p => p.id !== post.id), mine = post.people.find(y => y.person_id === x.person_id);
             return `<tr><td><input type="checkbox" class="ack" data-id="${esc(x.person_id)}" ${asel.has(x.person_id) ? 'checked' : ''} aria-label="選取 ${esc(x.name)}"></td>
               <td>${esc(x.name)}${mine && !mine.ok ? ' <span class="badge warn">需重新安排</span>' : ''}${changed.has(x.person_id) ? ' <span class="badge">待通知</span>' : ''}<div class="dim">${esc(x.phone || '')}</div></td>
               <td>${esc(x.shifts)}</td><td>${other.length ? other.map(p => esc(postTime(p) + ' ' + p.name)).join('<br>') : '<span class="dim">—</span>'}</td><td>${contact(x)}</td></tr>`; }).join('')}
-          ${post.people.filter(y => !people.some(x => x.person_id === y.person_id)).map(y => `<tr><td><input type="checkbox" class="ack" data-id="${esc(y.person_id)}" ${asel.has(y.person_id) ? 'checked' : ''}></td><td>${esc(y.name)} <span class="badge warn">當天已無錄取班次</span></td><td>—</td><td>—</td><td>—</td></tr>`).join('')}
-          </tbody></table></div>` : '<div class="card empty">當天還沒有錄取的人，先到「招募」錄取或排班。</div>'}
+          ${post.people.filter(y => !shiftPeople.some(x => x.person_id === y.person_id)).map(y => `<tr><td><input type="checkbox" class="ack" data-id="${esc(y.person_id)}" ${asel.has(y.person_id) ? 'checked' : ''}></td><td>${esc(y.name)} <span class="badge warn">已不在這個班次</span></td><td>—</td><td>—</td><td>—</td></tr>`).join('')}
+          </tbody></table></div>` : '<div class="card empty">這個班次還沒有錄取的人，先到「招募」錄取或排班。</div>'}
         <div class="bulk"><span class="grow">已勾 ${sel.length} 人${post.headcount ? '（上限 ' + post.headcount + '）' : ''}${dirty ? '　<b>尚未儲存</b>' : ''}${sel.length > (post.headcount || 1e9) ? '<div style="color:#ffd27a;font-size:13px">超過人數上限，不能儲存</div>' : ''}</span>
           <button class="btn ghost" id="asave">儲存</button><button class="btn" id="asend">儲存並發送</button></div>`;
     } else if (posts.length) {
@@ -855,7 +889,7 @@ const stepPosts = {
           return `<tr><td>${esc(x.name)}${changed.has(x.person_id) ? ' <span class="badge">待通知</span>' : ''}</td><td>${esc(x.shifts)}</td><td>${ps.length ? ps.map(p => esc(postTime(p) + ' ' + p.name) + (p.people.find(y => y.person_id === x.person_id).ok ? '' : ' <span class="badge warn">需重新安排</span>')).join('<br>') : '<span class="dim">未分配</span>'}</td><td>${contact(x)}</td></tr>`; }).join('') || '<tr><td colspan="4" class="empty">當天還沒有錄取的人。</td></tr>'}
         </tbody></table></div><p class="sub" style="margin-top:8px">點上方崗位卡片，勾選人員後按「儲存」或「儲存並發送」。</p>`;
     }
-    return `<p class="sub" style="margin-bottom:12px">崗位是現場分工（入口、收銀…），只是標記，不改上班時間、時薪與契約。只能排當天已錄取的人，崗位時段要在本人錄取的班次內。工讀生只會看到已發送通知的崗位。</p>
+    return `<p class="sub" style="margin-bottom:12px">崗位是現場分工（入口、收銀…），建在班次上，只是標記，不改上班時間、時薪與契約。只能排這個班次已錄取的人。工讀生只會看到已發送通知的崗位。<br>集合：${P.meet_time || P.meet_place ? esc([P.meet_time, P.meet_place].filter(Boolean).join(' ')) : '尚未設定'}（在上方「編輯活動」設定，會附在崗位通知裡）</p>
       ${sendBox}${manualBox}${undBox}${banner}${dayChips}${form}${cards}${body}`;
   },
   bind: e => {
@@ -864,17 +898,18 @@ const stepPosts = {
     const reload = async () => { S.cache.posts = await rpc('admin_posts', { p_event: e.id }); S.aselFor = null; re(); };
     on('[data-pd]', 'click', (ev, b) => { S.filter.pday = b.dataset.pd; S.filter.ppost = ''; S.pedit = null; S.aselFor = null; re(); });
     on('[data-pp]', 'click', (ev, b) => { S.filter.ppost = b.dataset.pp; S.pedit = null; S.aselFor = null; re(); });
-    $('padd').onclick = () => { S.pform = S.pform ? null : { dates: [S.filter.pday] }; re(); };
-    const val = () => ({ start: $('pfs').value, end: $('pfe').value, headcount: $('pfh').value.trim(), meet_time: $('pfmt').value, meet_place: $('pfmp').value, leader: $('pfl').value, note: $('pfnote').value });
+    $('padd').onclick = () => { S.pform = S.pform ? null : { shift_ids: P.shifts.filter(s => s.work_date === S.filter.pday).map(s => s.id) }; re(); };
+    const val = () => ({ headcount: $('pfh').value.trim(), note: $('pfnote').value });
     if ($('pform')) {
       $('pfcancel').onclick = () => { S.pform = null; re(); };
       $('pform').onsubmit = async ev => { ev.preventDefault();
-        const names = $('pfn').value.split(/[,，、\n]/).map(s => s.trim()).filter(Boolean), dates = [...document.querySelectorAll('[data-pfd]')].filter(c => c.checked).map(c => c.dataset.pfd);
-        S.pform = Object.assign({ names: $('pfn').value, dates }, val());
+        const names = $('pfn').value.split(/[,，、\n]/).map(s => s.trim()).filter(Boolean), shift_ids = [...document.querySelectorAll('[data-pfs]')].filter(c => c.checked).map(c => c.dataset.pfs);
+        S.pform = Object.assign({ names: $('pfn').value, shift_ids }, val());
         if (!names.length) { $('pfm').innerHTML = '<div class="msg err">請輸入崗位名稱。</div>'; return; }
-        const r = await rpc('admin_posts_create', { p_event: e.id, p_data: Object.assign({ names, dates }, val()) });
+        if (!shift_ids.length) { $('pfm').innerHTML = '<div class="msg err">請勾選至少一個班次。</div>'; return; }
+        const r = await rpc('admin_posts_create', { p_event: e.id, p_data: Object.assign({ names, shift_ids }, val()) });
         if (!r.ok) { $('pfm').innerHTML = '<div class="msg err">' + esc(postErr(r)) + '</div>'; return; }
-        S.pform = null; flash(r.skipped.length ? 'warn' : 'ok', '已建立 ' + r.created + ' 個崗位' + (r.skipped.length ? '，' + r.skipped.length + ' 個同一天已有同名同時段，略過' : '') + '。'); reload(); };
+        S.pform = null; flash(r.skipped.length ? 'warn' : 'ok', '已建立 ' + r.created + ' 個崗位' + (r.skipped.length ? '，' + r.skipped.length + ' 個在同一班次已有同名崗位，略過' : '') + '。'); reload(); };
     }
     if ($('psend')) $('psend').onclick = () => stepPosts.preview(e);
     if ($('psendno')) $('psendno').onclick = () => { S.postPreview = null; re(); };
@@ -890,6 +925,10 @@ const stepPosts = {
     const post = P.posts.find(p => p.id === S.filter.ppost);
     if (!post) return;
     $('pedit').onclick = () => { S.pedit = S.pedit === post.id ? null : post.id; re(); };
+    // 負責人選單：列出選定班次錄取的人；換班次就重列
+    const fillLeader = () => { const sel = $('pfld'); if (!sel) return; const sh = P.shifts.find(s => s.id === $('pfsh').value), cur = sel.value || post.leader_person_id || '';
+      sel.innerHTML = (post.leader_legacy ? '<option value="">（保留原本的「' + esc(post.leader_legacy) + '」）</option><option value="__clear">（不指定，清除原本的負責人）</option>' : '<option value="">（不指定）</option>') + (sh ? sh.people : []).map(x => `<option value="${esc(x.person_id)}" ${x.person_id === cur ? 'selected' : ''}>${esc(x.name)}</option>`).join(''); };
+    if ($('pfsh')) { fillLeader(); $('pfsh').onchange = fillLeader; }
     $('pdel').onclick = async () => {
       if (S.confirm !== 'delpost:' + post.id) { S.confirm = 'delpost:' + post.id; return re(); }
       S.confirm = null;
@@ -897,7 +936,9 @@ const stepPosts = {
       if (!r.ok) { flash('err', postErr(r)); return reload(); }
       S.filter.ppost = ''; flash('ok', '已刪除「' + post.name + '」' + (post.people.length ? '，排在上面的 ' + post.people.length + ' 人有異動，記得發送通知。' : '。')); reload(); };
     if ($('peform')) $('peform').onsubmit = async ev => { ev.preventDefault();
-      const r = await rpc('admin_post_update', { p_post: post.id, p_data: Object.assign({ name: $('pfn').value }, val()) });
+      // 負責人：只有改了選擇才送出（舊資料的自由文字負責人不會因為只改備註就被清掉）
+      const lv = $('pfld').value, leaderPatch = lv === '__clear' ? { leader_person_id: '' } : lv !== (post.leader_person_id || '') ? { leader_person_id: lv } : {};
+      const r = await rpc('admin_post_update', { p_post: post.id, p_data: Object.assign({ name: $('pfn').value, shift_id: $('pfsh').value }, leaderPatch, val()) });
       if (!r.ok) { $('pem').innerHTML = '<div class="msg err">' + esc(postErr(r)) + '</div>'; return; }
       S.pedit = null; flash('ok', '崗位已更新' + (post.people.length ? '，排在上面的人有異動，記得發送通知。' : '。')); reload(); };
     on('.ack', 'change', (ev, c) => { c.checked ? S.asel.add(c.dataset.id) : S.asel.delete(c.dataset.id); re(); });
@@ -944,6 +985,9 @@ const stepAtt = {
     on('tbody tr[data-k]', 'click', (ev, tr) => openDetail('att', tr.dataset.k, e));
     $('addatt').onclick = () => openDetail('addatt', 'new', e);
     $('cfgsave').onclick = async () => {
+      const cfg0 = S.cache.settings || {};
+      if (($('br').value !== String(cfg0.default_break_minutes == null ? '' : cfg0.default_break_minutes) || ($('hr') && $('hr').value !== String(cfg0.default_hourly_rate == null ? '' : cfg0.default_hourly_rate)))
+          && !await contractNotify(confirmedCount(), '時薪與休息時間')) return;
       const r = await rpc('admin_update_event', { p_id: e.id, p_patch: Object.assign({ default_break_minutes: $('br').value, late_grace_minutes: $('grace').value }, $('hr') ? { default_hourly_rate: $('hr').value, insured_salary: $('ins').value } : {}) });
       flash(r.ok ? 'ok' : 'err', r.ok ? '設定已儲存。時薪與投保薪資在重新產生薪資單時套用。' : evErr(r, e, '儲存失敗，請確認時薪、休息分鐘、投保薪資都是數字，遲到寬限是 0–60 分鐘（或空白）。')); refreshEvent(e, 'att');
     };
@@ -1036,6 +1080,7 @@ const stepPublish = {
       flash('ok', `已下載 ${hid.length} 人的缺資料名單。`);
     });
     b('remind', async () => {
+      if (!await confirmNotify('確定用 LINE 提醒補資料？', ['會傳給這場活動資料不全、有綁 LINE 的人，請他補上缺的資料（今天已提醒過的不會重複）。', '沒綁 LINE、有 Email 的依 Email 通知設定改寄信。'])) return;
       const el = $('remind'); el.disabled = true; el.textContent = '傳送中…';
       const r = await rpc('admin_remind_incomplete', { p_event: e.id });
       flash(r.ok ? 'ok' : 'err', r.ok ? `已排入 LINE 提醒 ${r.queued} 人${r.mailed ? '、Email ' + r.mailed + ' 人' : ''}（今天已提醒過的不會重複）。${r.no_line ? r.no_line + ' 人沒有綁 LINE' + (r.mailed ? '（有 Email 的已另外寄信）' : '') + '，需要另外聯絡。' : ''}` : '提醒失敗，請再試一次。');
@@ -1145,6 +1190,7 @@ const stepPayout = {
       const pm = readPayMode('pp');
       if ($('ppmode').value === 'date' && !pm.pay_date) { flash('err', '請選擇發薪日。'); return refreshEvent(e, 'payout'); }
       if ($('ppmode').value === 'days' && pm.pay_within_days === '') { flash('err', '請填活動結束後幾天內發薪。'); return refreshEvent(e, 'payout'); }
+      if (!await contractNotify(confirmedCount(), '發薪日')) return;
       const r = await rpc('admin_update_event', { p_id: e.id, p_patch: Object.assign({ apply_to_payslips: true }, pm) });
       flash(r.ok ? 'ok' : 'err', r.ok ? '發薪日 ' + d(r.pay_date) + ' 已套用到 ' + r.payslips_updated + ' 張薪資單。' : (PAY_ERR[r.error] || evErr(r, e, '儲存失敗。'))); refreshEvent(e, 'payout');
     };
@@ -1201,6 +1247,7 @@ async function openDetail(kind, key, e, keepScroll) {
     $('toperson').onclick = () => go('#/people/' + a.person_id);
     if ($('photo')) $('photo').onclick = () => viewDoc(a.person_id, 'photo');
     const decide = async (items, st) => {
+      if (st === 'accepted' && !await confirmNotify('確定錄取 ' + a.name + ' 並通知？', ['錄取後會通知本人上班時間，並請他確認勞動契約。', '有綁 LINE 的人約 2 分鐘後會收到 LINE；沒綁 LINE、有 Email 的依 Email 通知設定改寄信。'])) return;
       const r = await rpc('admin_decide', { p_items: items, p_status: st });
       const parts = []; if ((r.full || []).length) parts.push('名額已滿：' + r.full.join('、'));
       if ((r.clash || []).length) parts.push(r.clash.join('、') + ' 未錄取：他在同一時段已經錄取了其他班次（可能是另一場活動），同一個人不能同時上兩班。請先到那一班取消錄取');
@@ -1226,6 +1273,8 @@ async function openDetail(kind, key, e, keepScroll) {
       ${x ? '<button class="link" id="del" style="margin-top:12px;color:var(--danger)">刪除班次</button><p class="sub" style="margin-top:8px">修改已有人錄取的班次，錄取者需要重新確認契約。</p>' : '<p class="sub" style="margin-top:10px">結束時間早於開始時間會視為跨夜班。</p>'}`;
     bindClose();
     $('save').onclick = async () => {
+      if (x && ($('sd').value !== x.work_date || $('ss').value !== x.start || $('se').value !== x.end || $('sr').value !== (x.role || '') || ($('sp') && $('sp').value !== String(x.rate == null ? '' : x.rate)))
+          && !await contractNotify(confirmedCount(a => a.shifts[key] === 'accepted'), '班次的日期、時間、職務與時薪')) return;
       const r = await rpc('admin_save_shifts', { p_event: e.id, p_shift: x ? key : null, p_patch: { work_date: $('sd').value, until_date: $('su') ? $('su').value : '', start: $('ss').value, end: $('se').value, role: $('sr').value, headcount: $('sh').value, rate: $('sp') ? $('sp').value : '', note: $('sn').value } });
       if (!r.ok) { $('dm').innerHTML = '<div class="msg err">' + ({ below_accepted: '人數不能少於已錄取人數。', overlap: '改了之後會跟某位錄取者的其他班次時間重疊，請先調整他的錄取。',
         outside_event: '班次日期不在活動期間（' + d(r.start_date) + (r.end_date !== r.start_date ? '–' + d(r.end_date) : '') + '）內。請先按上方「編輯活動」把活動日期延長，再新增這個班次。' }[r.error] || '請確認日期、時間（例如 10:00）與人數。') + '</div>'; return; }
@@ -2350,7 +2399,11 @@ async function viewSettings(tab) {
       if (!r.ok) { $('rsm').innerHTML = '<div class="msg err">' + (r.error === 'line_not_ready' ? 'LINE 通知還沒設定好或已關閉，不能要求報名前綁定 LINE。' : r.error === 'bad_grace' ? '遲到寬限請填 0–60 的整數。' : '儲存失敗。') + '</div>'; return; }
       S.cache.stale = true; flash('ok', '報名方式已更新。'); viewSettings('recruit'); };
   }
-  if (f('cf')) f('cf').onsubmit = async ev => { ev.preventDefault(); const r = await rpc('admin_update_employer', { p_patch: { legal_name: $('ln').value, tax_id: $('tx').value, contact: $('ct').value } }); if (!r.ok) { $('dm').innerHTML = '<div class="msg err">' + (r.error === 'contact_too_long' ? '聯絡窗口最多 200 字。' : '統一編號必須是 8 個數字。') + '</div>'; return; } await loadOverview(); flash('ok', '公司資料已更新。'); viewSettings('company'); };
+  if (f('cf')) f('cf').onsubmit = async ev => { ev.preventDefault();
+    const em0 = S.ov.employer || {};
+    if (($('ln').value.trim() !== (em0.legal_name || '') || $('tx').value.trim() !== (em0.tax_id || ''))
+        && !await confirmNotify('確定修改公司全名或統一編號？', ['公司名稱會寫進勞動契約；還沒結束的活動中，已確認契約的人都要重新確認，系統會用 LINE 通知他們（沒綁 LINE、有 Email 的依 Email 通知設定改寄信）。'])) return;
+    const r = await rpc('admin_update_employer', { p_patch: { legal_name: $('ln').value, tax_id: $('tx').value, contact: $('ct').value } }); if (!r.ok) { $('dm').innerHTML = '<div class="msg err">' + (r.error === 'contact_too_long' ? '聯絡窗口最多 200 字。' : '統一編號必須是 8 個數字。') + '</div>'; return; } await loadOverview(); flash('ok', '公司資料已更新。'); viewSettings('company'); };
   if (f('hf')) {
     f('hf').onsubmit = async ev => { ev.preventDefault(); const r = await rpc('admin_holidays', { p_set: { day: $('hd').value, name: $('hn').value.trim() } }); if (r.ok === false) { $('dm').innerHTML = '<div class="msg err">日期或名稱有誤。</div>'; return; } flash('ok', '已新增。'); viewSettings('holidays'); };
     on('[data-del]', 'click', async (ev, b) => { await rpc('admin_holidays', { p_set: { day: b.dataset.del, name: '' } }); flash('ok', '已刪除 ' + d(b.dataset.del) + '。'); viewSettings('holidays'); });
@@ -2374,7 +2427,9 @@ async function viewSettings(tab) {
   if (f('lf')) {
     $('lf').onsubmit = async ev => { ev.preventDefault(); const r = await rpc('admin_line_settings', { p_patch: { basic_id: $('bid').value, enabled: $('len').checked, bind_method: $('lbm').value } });
       if (!r.ok) { $('lm').innerHTML = '<div class="msg err">官方帳號 ID 格式不正確，應像 @123abcde。</div>'; return; } flash('ok', 'LINE 設定已儲存。'); viewSettings('line'); };
-    $('tf').onsubmit = async ev => { ev.preventDefault(); const r = await rpc('admin_line_test', { p_national_id: $('tid').value });
+    $('tf').onsubmit = async ev => { ev.preventDefault();
+      if (!await confirmNotify('確定傳送 LINE 測試訊息？', ['會立刻傳一則測試訊息給這個身分證字號的人（要已綁定 LINE）。'])) return;
+      const r = await rpc('admin_line_test', { p_national_id: $('tid').value });
       if (!r.ok) { $('tm').innerHTML = '<div class="msg err">' + ({ no_person: '找不到這個身分證字號。', not_linked: '這個人還沒有綁定 LINE。' }[r.error] || '傳送失敗。') + '</div>'; return; }
       const fr = await lineCall('flush'); $('tm').innerHTML = fr.ok && fr.sent ? '<div class="msg ok">已傳給 ' + esc(r.name) + '，請檢查 LINE。</div>' : '<div class="msg err">已排入佇列但尚未送出：' + esc(fr.error === 'not_configured' ? 'LINE 金鑰還沒設定' : '請看下方紀錄') + '。</div>'; };
     $('hkc').onclick = async () => { try { await navigator.clipboard.writeText($('hk').value); $('hkc').textContent = '已複製'; } catch (err) { $('hk').select(); } };

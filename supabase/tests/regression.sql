@@ -244,6 +244,25 @@ begin
   perform public.admin_approve_attendance(atok, att, 'overtime', false);
   if (select public.att_minutes(a) from public.attendance a where id = att) <> 270 then fails := fails || ' [19g revoke overtime]'; end if;
   if public.admin_approve_attendance('bad-token', att, 'early', true)->>'error' is distinct from 'session' then fails := fails || ' [19h approve without session]'; end if;
+  -- 19i. 跨夜班凌晨才到：昨天開始、還沒下班的班次要找得到（算昨天的班、提示遲到），不能回「沒有排班」
+  --      用「昨天 現在+2 小時 開始、今天 現在+1 小時 結束」的班（跨夜、進行中）；現在 22:00–23:00 之間建不出這種班，略過
+  if (now() at time zone 'Asia/Taipei')::time not between '21:55' and '23:05' then
+    declare e19 uuid; s19 uuid; ap19 uuid; p19 uuid; t19 text := encode(extensions.gen_random_bytes(16), 'hex');
+    begin
+      insert into public.people(national_id, name, profile_source) values ('Z999990019', '測試十九', 'test') returning id into p19;
+      insert into public.sessions(token_hash, person_id, expires_at) values (encode(extensions.digest(t19, 'sha256'), 'hex'), p19, now() + interval '1 hour');
+      insert into public.events(employer_id, name, start_date, end_date) values (emp, '跨夜測試', v_today - 1, v_today - 1) returning id into e19;
+      insert into public.shifts(event_id, work_date, start_time, end_time, headcount) values
+        (e19, v_today - 1, ((now() at time zone 'Asia/Taipei') + interval '2 hours')::time(0), ((now() at time zone 'Asia/Taipei') + interval '1 hour')::time(0), 1) returning id into s19;
+      insert into public.applications(event_id, person_id, status) values (e19, p19, 'active') returning id into ap19;
+      insert into public.application_shifts(application_id, shift_id, status) values (ap19, s19, 'accepted');
+      insert into public.checkin_tickets(ticket_hash, event_id, expires_at) values (encode(extensions.digest('regress-ticket-19', 'sha256'), 'hex'), e19, now() + interval '10 minutes');
+      r := public.payroll_clock(t19, 'regress-ticket-19', 'in');
+      if r->>'error' is distinct from 'need_ack' or r->'notice'->>'kind' is distinct from 'late' then fails := fails || ' [19i overnight after midnight: ' || r::text || ']'; end if;
+      r := public.payroll_clock(t19, 'regress-ticket-19', 'in', true);
+      if (select work_date from public.attendance where person_id = p19 and event_id = e19) is distinct from v_today - 1 then fails := fails || ' [19j overnight work_date]'; end if;
+    end;
+  end if;
 
   -- 20. 工讀生密碼至少 7 個字（與民國生日 7 碼一致）；管理員仍至少 8 個字
   if public.payroll_change_password(tok2, '0890101', '123456')->>'error' is distinct from 'too_short' then fails := fails || ' [20a worker 6 accepted]'; end if;
@@ -1250,10 +1269,10 @@ begin
     if coalesce(position('華南' in public.payroll_contract_text_for(e57, p57, array(select id from public.shifts where event_id = e57))), 1) > 0 then fails := fails || ' [57k contract no bank name]'; end if;
   end;
 
-  -- 58. 崗位：批量新增（多名稱×多天、重複略過）、排人（只限當天錄取、時段要在班次內、同人不重疊、人數上限、整筆不存）、
-  --     發送（只通知有變動的人、LINE／Email／自行聯絡、移出也通知、2 分鐘內再發只更新內容）、修改刪除、提醒／匯出／工讀生端看得到已通知的崗位、權限
+  -- 58. 崗位（建在班次上）：批量新增（多名稱×多班次、重複略過）、排人（只限錄取、時段在班次內、同人不重疊、人數上限、整筆不存）、負責人只能選該班次錄取的人、
+  --     集合資訊在活動設定、班次改時間崗位跟著改、發送（只通知有變動、LINE／Email／自行聯絡、移出也通知、再發只更新同一則）、修改刪除、提醒／匯出／工讀生端、權限
   declare e58 uuid; d1 date := v_today + 1; d2 date := v_today + 2; pa58 uuid; pb58 uuid; pc58 uuid; s1 uuid; s2 uuid; s3 uuid; ap uuid;
-    r58 jsonb; ent1 uuid; cas1 uuid; ent2 uuid; late uuid; t58 text := encode(extensions.gen_random_bytes(16), 'hex'); n58 int;
+    r58 jsonb; ent1 uuid; cas1 uuid; ent2 uuid; late uuid; t58 text; n58 int;
   begin
     update public.app_settings set value = 'true' where key = 'line_enabled';
     insert into public.people(national_id, name, profile_source, line_user_id) values ('Z999990058', '測試五八甲', 'test', 'Uregress58') returning id into pa58;
@@ -1262,58 +1281,80 @@ begin
     insert into public.events(employer_id, name, start_date, end_date, recruiting) values (emp, '回歸58', d1, d2, false) returning id into e58;
     insert into public.shifts(event_id, work_date, start_time, end_time, headcount) values (e58, d1, '10:00', '18:00', 5) returning id into s1;
     insert into public.shifts(event_id, work_date, start_time, end_time, headcount) values (e58, d2, '10:00', '14:00', 5) returning id into s2;
+    insert into public.shifts(event_id, work_date, start_time, end_time, headcount) values (e58, d1, '18:00', '20:00', 5) returning id into s3;
     insert into public.applications(event_id, person_id, status) values (e58, pa58, 'active') returning id into ap;
     insert into public.application_shifts(application_id, shift_id, status) values (ap, s1, 'accepted'), (ap, s2, 'accepted');
     insert into public.applications(event_id, person_id, status) values (e58, pb58, 'active') returning id into ap;
     insert into public.application_shifts(application_id, shift_id, status) values (ap, s1, 'accepted');
     insert into public.applications(event_id, person_id, status) values (e58, pc58, 'active') returning id into ap;
     insert into public.application_shifts(application_id, shift_id, status) values (ap, s1, 'applied');
-    -- 批量新增
-    r58 := public.admin_posts_create(atok, e58, jsonb_build_object('names', jsonb_build_array('入口', ' 收銀 ', '入口'), 'dates', jsonb_build_array(d1, d2),
-      'start', '10:00', 'end', '13:00', 'headcount', 2, 'meet_place', '正門', 'meet_time', '09:40', 'leader', '現場甲', 'note', '穿黑色上衣'));
-    if (r58->>'created')::int <> 4 then fails := fails || ' [58a create ' || r58::text || ']'; end if;
-    if (public.admin_posts_create(atok, e58, jsonb_build_object('names', jsonb_build_array('入口'), 'dates', jsonb_build_array(d1), 'start', '10:00', 'end', '13:00'))->>'created')::int <> 0
-       then fails := fails || ' [58b duplicate skipped]'; end if;
-    if public.admin_posts_create(atok, e58, jsonb_build_object('names', jsonb_build_array('X'), 'dates', jsonb_build_array(d2 + 1), 'start', '10:00', 'end', '13:00'))->>'error' is distinct from 'bad_date'
-       or public.admin_posts_create(atok, e58, jsonb_build_object('names', jsonb_build_array(repeat('長', 41)), 'dates', jsonb_build_array(d1), 'start', '10:00', 'end', '13:00'))->>'error' is distinct from 'bad_name'
-       or public.admin_posts_create(atok, e58, jsonb_build_object('names', jsonb_build_array('X'), 'dates', jsonb_build_array(d1), 'start', '10:00', 'end', '10:00'))->>'error' is distinct from 'bad_time'
-       or public.admin_posts_create(atok, e58, jsonb_build_object('names', jsonb_build_array('X'), 'dates', jsonb_build_array(d1), 'start', '10:00', 'end', '11:00', 'headcount', 0))->>'error' is distinct from 'bad_headcount'
+    -- 批量新增：時段跟著班次
+    r58 := public.admin_posts_create(atok, e58, jsonb_build_object('names', jsonb_build_array('入口', ' 收銀 ', '入口'), 'shift_ids', jsonb_build_array(s1, s2), 'headcount', 2, 'note', '穿黑色上衣'));
+    if (r58->>'created')::int <> 4 or exists (select 1 from public.event_posts where event_id = e58 and (start_time, end_time) <> (select start_time, end_time from public.shifts where id = shift_id))
+       then fails := fails || ' [58a create ' || r58::text || ']'; end if;
+    if (public.admin_posts_create(atok, e58, jsonb_build_object('names', jsonb_build_array('入口'), 'shift_ids', jsonb_build_array(s1)))->>'created')::int <> 0 then fails := fails || ' [58b duplicate skipped]'; end if;
+    if public.admin_posts_create(atok, e58, jsonb_build_object('names', jsonb_build_array('X'), 'shift_ids', jsonb_build_array(gen_random_uuid())))->>'error' is distinct from 'bad_shift'
+       or public.admin_posts_create(atok, e58, jsonb_build_object('names', jsonb_build_array('X'), 'shift_ids', jsonb_build_array('not-a-uuid')))->>'error' is distinct from 'bad_shift'
+       or public.admin_posts_create(atok, e58, jsonb_build_object('names', jsonb_build_array(repeat('長', 41)), 'shift_ids', jsonb_build_array(s1)))->>'error' is distinct from 'bad_name'
+       or public.admin_posts_create(atok, e58, jsonb_build_object('names', jsonb_build_array('X'), 'shift_ids', jsonb_build_array(s1), 'headcount', 0))->>'error' is distinct from 'bad_headcount'
        then fails := fails || ' [58c validation]'; end if;
-    select id into ent1 from public.event_posts where event_id = e58 and work_date = d1 and name = '入口';
-    select id into cas1 from public.event_posts where event_id = e58 and work_date = d1 and name = '收銀';
-    select id into ent2 from public.event_posts where event_id = e58 and work_date = d2 and name = '入口';
+    select id into ent1 from public.event_posts where shift_id = s1 and name = '入口';
+    select id into cas1 from public.event_posts where shift_id = s1 and name = '收銀';
+    select id into ent2 from public.event_posts where shift_id = s2 and name = '入口';
     -- 排人
     if (public.admin_post_assign(atok, ent1, array[pa58, pb58])->>'added')::int <> 2 then fails := fails || ' [58d assign]'; end if;
     if public.admin_post_assign(atok, ent1, array[pa58, pb58, pc58])->>'error' is distinct from 'over' then fails := fails || ' [58e headcount]'; end if;
     if public.admin_post_assign(atok, cas1, array[pc58])->>'error' is distinct from 'not_accepted' then fails := fails || ' [58f not accepted]'; end if;
     r58 := public.admin_post_assign(atok, cas1, array[pa58]);
     if r58->>'error' is distinct from 'conflict' or not (r58#>'{conflict,overlap}') ? '測試五八甲' then fails := fails || ' [58g overlap ' || r58::text || ']'; end if;
-    perform public.admin_posts_create(atok, e58, jsonb_build_object('names', jsonb_build_array('後勤'), 'dates', jsonb_build_array(d1), 'start', '17:00', 'end', '19:00'));
-    select id into late from public.event_posts where event_id = e58 and work_date = d1 and name = '後勤';
+    perform public.admin_posts_create(atok, e58, jsonb_build_object('names', jsonb_build_array('後勤'), 'shift_ids', jsonb_build_array(s3)));
+    select id into late from public.event_posts where shift_id = s3 and name = '後勤';
     r58 := public.admin_post_assign(atok, late, array[pa58]);
     if r58->>'error' is distinct from 'conflict' or not (r58#>'{conflict,outside}') ? '測試五八甲' then fails := fails || ' [58h outside shift]'; end if;
     if exists (select 1 from public.post_assignments where post_id in (cas1, late)) then fails := fails || ' [58i nothing saved on error]'; end if;
+    -- 錄取的是另一個同時段的班次也不行：一定要是崗位所在的班次
+    declare s4 uuid; pe58 uuid;
+    begin
+      insert into public.shifts(event_id, work_date, start_time, end_time, role, headcount) values (e58, d1, '10:00', '18:00', '別組', 5) returning id into s4;
+      insert into public.people(national_id, name, profile_source) values ('Z999990062', '測試五八戊', 'test') returning id into pe58;
+      insert into public.applications(event_id, person_id, status) values (e58, pe58, 'active') returning id into ap;
+      insert into public.application_shifts(application_id, shift_id, status) values (ap, s4, 'accepted');
+      r58 := public.admin_post_assign(atok, ent1, array[pa58, pe58]);
+      if r58->>'error' is distinct from 'conflict' or not (r58#>'{conflict,outside}') ? '測試五八戊' then fails := fails || ' [58an other shift same time ' || r58::text || ']'; end if;
+      delete from public.application_shifts where application_id = ap; delete from public.applications where id = ap; delete from public.shifts where id = s4;
+    end;
     perform public.admin_post_assign(atok, ent2, array[pa58]);
+    -- 負責人只能選該班次錄取的人；集合資訊在活動設定
+    if public.admin_post_update(atok, ent1, jsonb_build_object('name', '入口', 'shift_id', s1, 'headcount', 2, 'note', '穿黑色上衣', 'leader_person_id', pc58))->>'error' is distinct from 'bad_leader'
+       then fails := fails || ' [58ai bad leader]'; end if;
+    if (public.admin_post_update(atok, ent1, jsonb_build_object('name', '入口', 'shift_id', s1, 'headcount', 2, 'note', '穿黑色上衣', 'leader_person_id', pb58))->>'ok')::boolean is not true
+       then fails := fails || ' [58aj leader]'; end if;
+    if public.admin_save_event_info(atok, e58, jsonb_build_object('meet_time', '25:00'))->>'error' is distinct from 'bad_meet_time' then fails := fails || ' [58ak bad meet time]'; end if;
+    perform public.admin_save_event_info(atok, e58, jsonb_build_object('meet_time', '09:40', 'meet_place', '正門'));
+    if (public.admin_recruit(atok, e58)#>>'{event,meet_place}') is distinct from '正門' then fails := fails || ' [58al meet in event]'; end if;
     -- 發送
     r58 := public.admin_posts_send(atok, e58, true);
     if (r58->>'people')::int <> 2 or (r58->>'line')::int <> 1 or (r58->>'line')::int + (r58->>'mail')::int + jsonb_array_length(r58->'manual') <> 2 then fails := fails || ' [58j dry ' || r58::text || ']'; end if;
     if exists (select 1 from public.notifications where event_id = e58 and kind = 'post') then fails := fails || ' [58k dry sends nothing]'; end if;
     perform public.admin_posts_send(atok, e58, false);
     select body into t58 from public.notifications where event_id = e58 and person_id = pa58 and kind = 'post' and channel = 'line' and status = 'pending';
-    if t58 is null or position('入口' in t58) = 0 or position('集合：09:40 正門' in t58) = 0 or position('負責人：現場甲' in t58) = 0 or position(to_char(d2, 'MM/DD') in t58) = 0 then fails := fails || ' [58l line body]'; end if;
+    if t58 is null or position('入口' in t58) = 0 or position('集合：09:40 正門' in t58) = 0 or position('負責人：測試五八乙' in t58) = 0 or position(to_char(d2, 'MM/DD') in t58) = 0 then fails := fails || ' [58l line body]'; end if;
     if (public.admin_posts_send(atok, e58, true)->>'people')::int <> 0 or jsonb_array_length(public.admin_posts(atok, e58)->'changes') <> 0 then fails := fails || ' [58m nothing left]'; end if;
-    -- 移出也通知；2 分鐘內再發只更新同一則
+    -- 移出也通知；再發只更新同一則
     perform public.admin_post_assign(atok, ent2, array[]::uuid[]);
     if (public.admin_posts_send(atok, e58, false)->>'people')::int <> 1 then fails := fails || ' [58n removed notified]'; end if;
     select count(*) into n58 from public.notifications where event_id = e58 and person_id = pa58 and kind = 'post' and status = 'pending';
     select body into t58 from public.notifications where event_id = e58 and person_id = pa58 and kind = 'post' and status = 'pending';
     if n58 <> 1 or position('崗位已取消' in t58) = 0 then fails := fails || ' [58o one pending updated]'; end if;
     if exists (select 1 from public.post_notice_state where event_id = e58 and person_id = pa58 and work_date = d2) then fails := fails || ' [58p state cleared]'; end if;
-    -- 修改、刪除
-    if (public.admin_post_update(atok, ent1, jsonb_build_object('name', '入口A', 'start', '11:00', 'end', '15:00', 'headcount', 3))->>'ok')::boolean is not true then fails := fails || ' [58q update]'; end if;
-    r58 := public.admin_post_update(atok, ent1, jsonb_build_object('name', '入口A', 'start', '17:00', 'end', '19:00'));
-    if r58->>'error' is distinct from 'conflict' or (select start_time from public.event_posts where id = ent1) <> '11:00' then fails := fails || ' [58r update conflict rolled back]'; end if;
+    -- 修改、刪除；改到不涵蓋的班次會擋；班次改時間崗位跟著改
+    if (public.admin_post_update(atok, ent1, jsonb_build_object('name', '入口A', 'shift_id', s1, 'headcount', 3))->>'ok')::boolean is not true then fails := fails || ' [58q update]'; end if;
+    r58 := public.admin_post_update(atok, ent1, jsonb_build_object('name', '入口A', 'shift_id', s3, 'headcount', 3));
+    if r58->>'error' is distinct from 'conflict' or (select shift_id from public.event_posts where id = ent1) <> s1 then fails := fails || ' [58r update conflict rolled back]'; end if;
     if jsonb_array_length(public.admin_posts(atok, e58)->'changes') <> 2 then fails := fails || ' [58s edit marks changes]'; end if;
+    update public.shifts set start_time = '09:30' where id = s1;
+    if (select start_time from public.event_posts where id = ent1) <> '09:30' then fails := fails || ' [58ah shift time sync]'; end if;
+    update public.shifts set start_time = '10:00' where id = s1;
     perform public.admin_post_update(atok, cas1, jsonb_build_object('delete', true));
     if exists (select 1 from public.event_posts where id = cas1) then fails := fails || ' [58t delete]'; end if;
     -- 已通知的崗位：工讀生端、前一天提醒；匯出看目前的崗位
@@ -1324,14 +1365,16 @@ begin
     perform public.notify_enqueue_reminders();
     if position('入口A' in coalesce((select body from public.notifications where event_id = e58 and person_id = pa58 and kind = 'reminder' and channel = 'line'), '')) = 0 then fails := fails || ' [58v reminder]'; end if;
     if position('入口A' in coalesce((select x->>'posts' from jsonb_array_elements(public.admin_event_people_export(atok, e58)->'rows') x where (x->>'person_id')::uuid = pa58), '')) = 0 then fails := fails || ' [58w export]'; end if;
-    -- 活動改日期不能把崗位丟在範圍外
     if public.admin_update_event(atok, e58, jsonb_build_object('start_date', d2, 'end_date', d2))->>'error' is distinct from 'outside_dates' then fails := fails || ' [58x dates]'; end if;
+    -- 舊資料：沒有班次的崗位不能排人
+    insert into public.event_posts(event_id, work_date, name, start_time, end_time) values (e58, d1, '舊崗位', '12:00', '13:00') returning id into late;
+    if public.admin_post_assign(atok, late, array[pa58])->>'error' is distinct from 'no_shift' then fails := fails || ' [58am legacy no shift]'; end if;
     -- 權限
     if public.admin_posts('bad-token', e58)->>'error' is distinct from 'session' or public.admin_posts_create('bad-token', e58, '{}'::jsonb)->>'error' is distinct from 'session'
        or public.admin_post_assign('bad-token', ent1, array[]::uuid[])->>'error' is distinct from 'session' or public.admin_posts_send('bad-token', e58, true)->>'error' is distinct from 'session'
        or public.admin_post_update('bad-token', ent1, '{}'::jsonb)->>'error' is distinct from 'session' then fails := fails || ' [58y session]'; end if;
     if exists (select 1 from (values ('anon'), ('authenticated')) r(u), (values ('public.post_lines(uuid,uuid,date)'), ('public.post_changes(uuid)'), ('public.post_person_cover(uuid,uuid,date)'),
-         ('public.post_conflicts(uuid)'), ('public.admin_posts_core(text,uuid)'), ('public.post_clean(jsonb)'), ('public.post_span(date,time,time)')) f(fn) where has_function_privilege(r.u, f.fn, 'execute'))
+         ('public.post_conflicts(uuid)'), ('public.admin_posts_core(text,uuid)'), ('public.post_clean(jsonb)'), ('public.post_span(date,time,time)'), ('public.trg_shift_posts_sync()')) f(fn) where has_function_privilege(r.u, f.fn, 'execute'))
        or has_table_privilege('anon', 'public.event_posts', 'select') or has_table_privilege('anon', 'public.post_assignments', 'select') or has_table_privilege('anon', 'public.post_notice_state', 'select')
        then fails := fails || ' [58z grants]'; end if;
     -- 審查補測：沒有人員權限看不到電話但看得到通知方式；沒有活動權限不能用；自行聯絡的人也記為已處理；沒送達的列出來；原本就需重排的人不擋修改
@@ -1361,7 +1404,7 @@ begin
       if not exists (select 1 from jsonb_array_elements(public.admin_posts(atok, e58)->'undelivered') x where x->>'name' = '測試五八甲') then fails := fails || ' [58af undelivered]'; end if;
       -- 乙的班次取消後，乙在入口A變成需重排；只改備註仍可存
       update public.application_shifts set status = 'rejected' where shift_id = s1 and application_id = (select id from public.applications where event_id = e58 and person_id = pb58);
-      if (public.admin_post_update(atok, ent1, jsonb_build_object('name', '入口A', 'start', '11:00', 'end', '15:00', 'headcount', 3, 'note', '改備註'))->>'ok')::boolean is not true
+      if (public.admin_post_update(atok, ent1, jsonb_build_object('name', '入口A', 'shift_id', s1, 'headcount', 3, 'note', '改備註'))->>'ok')::boolean is not true
          then fails := fails || ' [58ag stale does not block]'; end if;
     end;
   end;
