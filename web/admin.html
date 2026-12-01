@@ -473,7 +473,7 @@ async function viewEvent(id, step) {
 async function refreshEvent(e, step) { await loadOverview(); S.cache.stale = true; return viewEvent(e.id, step || location.hash.split('/')[3]); }
 
 // 活動的薪資發放方式：轉帳要求匯款帳戶與存摺封面；現金不需要（需活動薪資權限才顯示）
-const PAYM_HTML = (id, v) => `<div><label for="${id}">薪資發放方式</label><select id="${id}"><option value="transfer" ${v !== 'cash' ? 'selected' : ''}>轉帳（工讀生要填匯款帳戶、上傳存摺封面）</option><option value="cash" ${v === 'cash' ? 'selected' : ''}>現金（不需要匯款帳戶與存摺）</option></select></div>`;
+const PAYM_HTML = (id, v) => `<div><label for="${id}">薪資發放方式</label><select id="${id}"><option value="transfer" ${v !== 'cash' ? 'selected' : ''}>轉帳（工讀生要填匯款帳戶、上傳存摺封面；非華南銀行扣跨行手續費 15 元）</option><option value="cash" ${v === 'cash' ? 'selected' : ''}>現金（不需要匯款帳戶與存摺）</option></select></div>`;
 // 編輯活動基本資料：名稱、日期、地點、說明（時薪、發薪日等在各步驟裡設定）
 async function toggleEditEvent(e, step) {
   const box = $('joinbox');

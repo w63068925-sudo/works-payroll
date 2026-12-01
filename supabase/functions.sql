@@ -2052,6 +2052,7 @@ begin
     insert into public.payslip_items(payslip_id, kind, code, label, amount, sort)
     values (v_id, 'deduction', 'labor_ins', format('勞保與就保自付額（%s 日，投保薪資 %s）', c->>'days', c->>'insured_salary'), (c->>'deductions')::numeric, 30);
   end if;
+  perform public.payslip_sync_transfer_fee(v_id);
   for w in select * from jsonb_array_elements(c->'warnings') loop
     insert into public.data_issues(event_id, payslip_id, person_id, severity, code, detail, resolved)
     values (p_event, v_id, pr.id, w->>'severity', w->>'code', w->>'detail', (w->>'code') || '|' || (w->>'detail') = any(v_done));
@@ -2070,7 +2071,7 @@ begin
   if v_pay is null then
     insert into public.data_issues(event_id, payslip_id, person_id, severity, code, detail, resolved) values (p_event, v_id, pr.id, 'warn', 'no_pay_date', '尚未設定發薪日', 'no_pay_date|尚未設定發薪日' = any(v_done));
   end if;
-  return jsonb_build_object('result', case when v_replaced then 'replaced' else 'created' end, 'id', v_id, 'gross', (c->>'gross')::numeric, 'net', (c->>'net')::numeric);
+  return jsonb_build_object('result', case when v_replaced then 'replaced' else 'created' end, 'id', v_id, 'gross', (c->>'gross')::numeric, 'net', (select s.net from public.payslips s where s.id = v_id));
 end $function$
 ;
 
@@ -4744,3 +4745,79 @@ end $function$
 revoke all on function public.trg_payslip_event_pay_method() from public, anon, authenticated;
 drop trigger if exists payslip_event_pay_method on public.payslips;
 create trigger payslip_event_pay_method before insert on public.payslips for each row execute function public.trg_payslip_event_pay_method();
+
+-- 跨行匯款手續費：公司用華南銀行（008）轉帳，華南不扣，其他銀行扣 15 元；現金不扣；還沒有銀行代碼的先不扣
+CREATE OR REPLACE FUNCTION public.transfer_fee(p_bank_code text, p_pay_method text)
+ RETURNS numeric
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO ''
+AS $function$
+  select (case when p_pay_method = 'transfer' and coalesce(p_bank_code, '') ~ '^\d{3}$' and p_bank_code <> '008' then 15 else 0 end)::numeric $function$
+;
+revoke all on function public.transfer_fee(text, text) from public, anon, authenticated;
+
+-- 依出勤產生的薪資單：同步「跨行匯款手續費」扣款列與應扣、實發。只動草稿；改發放方式時連同已發布、未發放的一起改
+-- 人工或舊表匯入的薪資單金額以原表為準，不動
+CREATE OR REPLACE FUNCTION public.payslip_sync_transfer_fee(p_slip uuid, p_allow_published boolean DEFAULT false)
+ RETURNS void
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+declare s public.payslips; v_bank text; v_old numeric; v_new numeric;
+begin
+  select * into s from public.payslips where id = p_slip for update;
+  if s.id is null or not s.generated or s.relation <> 'employment' or s.cash_paid_at is not null
+     or not (s.status = 'draft' or (p_allow_published and s.status = 'published')) then return; end if;
+  select p.bank_code into v_bank from public.people p where p.id = s.person_id;
+  v_new := public.transfer_fee(v_bank, s.pay_method);
+  select coalesce(sum(i.amount), 0) into v_old from public.payslip_items i where i.payslip_id = s.id and i.code = 'transfer_fee';
+  if v_old = v_new then return; end if;
+  delete from public.payslip_items where payslip_id = s.id and code = 'transfer_fee';
+  if v_new > 0 then
+    insert into public.payslip_items(payslip_id, kind, code, label, amount, sort) values (s.id, 'deduction', 'transfer_fee', '跨行匯款手續費', v_new, 40);
+  end if;
+  update public.payslips set deductions = coalesce(deductions, 0) - v_old + v_new,
+    net = case when net is null then null else net + v_old - v_new end
+  where id = s.id;
+end $function$
+;
+revoke all on function public.payslip_sync_transfer_fee(uuid, boolean) from public, anon, authenticated;
+
+-- 薪資單改發放方式（轉帳／現金）後同步手續費
+CREATE OR REPLACE FUNCTION public.trg_payslip_fee_method()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+begin
+  perform public.payslip_sync_transfer_fee(new.id, true);
+  return null;
+end $function$
+;
+revoke all on function public.trg_payslip_fee_method() from public, anon, authenticated;
+drop trigger if exists payslip_fee_method on public.payslips;
+create trigger payslip_fee_method after update of pay_method on public.payslips for each row
+  when (old.pay_method is distinct from new.pay_method) execute function public.trg_payslip_fee_method();
+
+-- 人員改銀行代碼後，同步他的薪資單草稿
+CREATE OR REPLACE FUNCTION public.trg_people_fee_bank()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+declare v uuid;
+begin
+  for v in select s.id from public.payslips s where s.person_id = new.id and s.status = 'draft' and s.generated loop
+    perform public.payslip_sync_transfer_fee(v);
+  end loop;
+  return null;
+end $function$
+;
+revoke all on function public.trg_people_fee_bank() from public, anon, authenticated;
+drop trigger if exists people_fee_bank on public.people;
+create trigger people_fee_bank after update of bank_code on public.people for each row
+  when (old.bank_code is distinct from new.bank_code) execute function public.trg_people_fee_bank();
