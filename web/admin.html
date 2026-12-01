@@ -146,6 +146,9 @@ button.stat{font:inherit;color:inherit;text-align:left;cursor:pointer;border-bot
 button.stat:hover{background:var(--soft)}
 button.stat.sel{border-bottom-color:var(--ink)}
 .chips{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+/* 手機：班次／方案等篩選列改成一行左右滑，避免長名稱斷成多行、標籤掉到下一行；表格裡的標籤可換行，不被切掉 */
+@media (max-width:640px){.chips{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch;margin-left:-16px;margin-right:-16px;padding:0 16px}.chips::-webkit-scrollbar{display:none}.chips>*{flex:0 0 auto}.chip{white-space:nowrap}
+  td .badge{white-space:normal;text-align:left;border-radius:10px}td[style*="white-space:normal"]{min-width:150px}}
 .chip{height:34px;padding:0 12px;border-radius:99px;border:1px solid var(--line);background:var(--card);cursor:pointer;font-size:13.5px}
 .chip[aria-pressed=true]{background:var(--ink);color:#fff;border-color:var(--ink)}
 .authwrap{max-width:420px;margin:60px auto;padding:0 16px}
