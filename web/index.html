@@ -449,7 +449,7 @@ async function viewSlip(id) {
         <dl class="kv">
           <dt>${contract ? '給付單位' : '雇主'}</dt><dd>${esc(p.employer.legal_name || p.employer.name)}${p.employer.tax_id ? '（統編 ' + esc(p.employer.tax_id) + '）' : ''}</dd>
           <dt>姓名</dt><dd>${esc(p.person.name)}　${esc(p.person.national_id)}</dd>
-          <dt>${contract ? '性質' : '崗位'}</dt><dd>${contract ? '勞務報酬（承攬）' : esc(p.role || '—')}</dd>
+          <dt>${contract ? '性質' : '職務'}</dt><dd>${contract ? '勞務報酬（承攬）' : esc(p.role || '—')}</dd>
           <dt>計薪區間</dt><dd>${esc(fmtPeriod(p.period_start, p.period_end))}</dd>
           <dt>發薪日</dt><dd>${esc(fmtDate(p.pay_date))}</dd>
           ${p.pay_method === 'cash' ? `<dt>發放方式</dt><dd>現金發放${p.cash_paid_at ? '（' + esc(fmtDate(new Date(p.cash_paid_at).toLocaleDateString('en-CA', { timeZone: 'Asia/Taipei' }))) + ' 已發放）' : '（待發放）'}</dd>`
@@ -759,6 +759,7 @@ function scheduleBlock() {
     <div class="row"><span class="name" style="font-weight:600">${esc(e.event)}</span>${e.contract_needed ? '<span class="pill warn">待確認契約</span>' : ''}</div>
     ${e.location ? '<div class="meta" style="font-size:13px;color:var(--muted)">' + esc(e.location) + '</div>' : ''}
     <div style="margin-top:8px">${e.shifts.map(s => `<div class="row" style="padding:5px 0;font-size:14px"><span>${esc(fmtDate(s.work_date, true).slice(5))}　${esc(s.start)}–${esc(s.end)}${s.role ? '　' + esc(s.role) : ''}</span><span class="pill ${SST[s.status][1]}">${SST[s.status][0]}</span></div>`).join('')}</div>
+    ${(e.posts || []).length ? '<div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--line)"><div style="font-size:13px;font-weight:600">崗位</div>' + e.posts.map(p => `<div style="font-size:14px;padding:4px 0"><div>${esc(fmtDate(p.work_date, true).slice(5))}</div><div style="white-space:pre-line;color:var(--muted);font-size:13px">${esc(p.text)}</div></div>`).join('') + '</div>' : ''}
     ${e.contract_needed ? `<button class="btn" style="margin-top:12px" data-contract="${esc(e.app_id)}">確認勞動契約</button>` : e.contract_accepted_at ? `<button class="link" data-contract="${esc(e.app_id)}">查看已確認的契約</button>` : ''}
     <button class="link" style="margin-left:14px" data-join="${esc(e.join)}">修改報名</button></div>`).join('');
 }

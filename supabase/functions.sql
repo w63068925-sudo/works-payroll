@@ -345,6 +345,10 @@ begin
                       join public.shifts sh on sh.id = x.shift_id where ap.event_id = p_event and ap.person_id = p.id and x.status = 'accepted' and sh.work_date = v_today order by sh.start_time limit 1),
       'yesterday_shift', (select to_char(sh.start_time, 'HH24:MI') || '–' || to_char(sh.end_time, 'HH24:MI') from public.application_shifts x join public.applications ap on ap.id = x.application_id
                       join public.shifts sh on sh.id = x.shift_id where ap.event_id = p_event and ap.person_id = p.id and x.status = 'accepted' and sh.work_date = v_today - 1 order by sh.start_time limit 1),
+      'today_posts', (select jsonb_agg(jsonb_build_object('id', q.id, 'name', q.name, 'start', to_char(q.start_time, 'HH24:MI'), 'end', to_char(q.end_time, 'HH24:MI')) order by q.start_time, q.name)
+                      from public.event_posts q join public.post_assignments qa on qa.post_id = q.id where q.event_id = p_event and qa.person_id = p.id and q.work_date = v_today),
+      'yesterday_posts', (select jsonb_agg(jsonb_build_object('id', q.id, 'name', q.name, 'start', to_char(q.start_time, 'HH24:MI'), 'end', to_char(q.end_time, 'HH24:MI')) order by q.start_time, q.name)
+                      from public.event_posts q join public.post_assignments qa on qa.post_id = q.id where q.event_id = p_event and qa.person_id = p.id and q.work_date = v_today - 1),
       'contract', (select ap.contract_accepted_at from public.applications ap where ap.event_id = p_event and ap.person_id = p.id),
       'slip', (select jsonb_build_object('id', s.id, 'status', s.status, 'relation', s.relation, 'role', s.role, 'net', s.net)
                from public.payslips s where s.event_id = p_event and s.person_id = p.id and s.status <> 'void' order by s.generated desc limit 1)
@@ -1172,7 +1176,8 @@ begin
   if v_start is null or (v_end is not null and v_end < v_start) then return jsonb_build_object('ok', false, 'error', 'bad_date'); end if;
   -- 已開的班次或出勤不能落在新的日期範圍外
   select count(*) into v_out from (
-    select work_date from public.shifts where event_id = p_id union all select work_date from public.attendance where event_id = p_id) x
+    select work_date from public.shifts where event_id = p_id union all select work_date from public.attendance where event_id = p_id
+    union all select work_date from public.event_posts where event_id = p_id) x
   where x.work_date < v_start or x.work_date > coalesce(v_end, v_start);
   if v_out > 0 then return jsonb_build_object('ok', false, 'error', 'outside_dates', 'count', v_out); end if;
   begin
@@ -1483,6 +1488,7 @@ begin
   select a.person_id, e.id, 'reminder',
     '【沃克思】提醒你明天 ' || to_char(v_tomorrow, 'MM/DD') || '（' || (array['日','一','二','三','四','五','六'])[extract(dow from v_tomorrow)::int + 1] || '）有「' || e.name || '」的班：' || E'\n'
       || string_agg(to_char(s.start_time, 'HH24:MI') || '–' || to_char(s.end_time, 'HH24:MI') || coalesce('　' || s.role, ''), E'\n' order by s.start_time) || E'\n'
+      || coalesce('崗位：' || E'\n' || (select ns.sig from public.post_notice_state ns where ns.event_id = e.id and ns.person_id = a.person_id and ns.work_date = v_tomorrow) || E'\n', '')
       || coalesce('地點：' || e.location || E'\n', '')
       || '到場請用手機掃現場 QR 碼簽到，下班記得簽退。',
     'reminder:' || a.person_id || ':' || e.id || ':' || v_tomorrow
@@ -2528,6 +2534,8 @@ begin
   return jsonb_build_object('ok', true, 'events', coalesce((select jsonb_agg(jsonb_build_object(
       'app_id', a.id, 'event', e.name, 'join', e.signup_code, 'location', e.location, 'start_date', e.start_date,
       'contract_needed', exists (select 1 from public.application_shifts x where x.application_id = a.id and x.status = 'accepted') and a.contract_accepted_at is null,
+      'posts', coalesce((select jsonb_agg(jsonb_build_object('work_date', ns.work_date, 'text', ns.sig) order by ns.work_date) from public.post_notice_state ns
+                 where ns.event_id = a.event_id and ns.person_id = v_pid and ns.work_date >= (now() at time zone 'Asia/Taipei')::date), '[]'::jsonb),
       'contract_accepted_at', a.contract_accepted_at,
       'shifts', coalesce((select jsonb_agg(jsonb_build_object('work_date', s.work_date, 'start', to_char(s.start_time,'HH24:MI'), 'end', to_char(s.end_time,'HH24:MI'), 'role', s.role, 'status', x.status) order by s.work_date, s.start_time)
                  from public.application_shifts x join public.shifts s on s.id = x.shift_id where x.application_id = a.id), '[]'::jsonb)
@@ -2959,6 +2967,8 @@ begin
   v_pay := public.admin_has_perm(p_token, 'event_pay');
   select coalesce(jsonb_agg(jsonb_build_object('person_id', p.id, 'name', p.name, 'national_id', p.national_id, 'birth_date', p.birth_date,
       'address', p.address, 'bank_code', p.bank_code, 'bank_branch', p.bank_branch, 'bank_account_name', p.bank_account_name, 'bank_account', p.bank_account,
+      'posts', (select string_agg(to_char(q.work_date, 'MM/DD') || ' ' || to_char(q.start_time, 'HH24:MI') || '–' || to_char(q.end_time, 'HH24:MI') || ' ' || q.name, '、' order by q.work_date, q.start_time)
+                from public.event_posts q join public.post_assignments qa on qa.post_id = q.id where q.event_id = p_event and qa.person_id = p.id),
       'net', case when v_pay then (select sum(s.net) from public.payslips s where s.person_id = p.id and s.event_id = p_event and s.status <> 'void') end,
       'docs', (select coalesce(jsonb_object_agg(d.kind, jsonb_build_object('file', d.path is not null,
                  'ext', lower(substring(d.path from '\.([A-Za-z0-9]+)$')),
@@ -4024,6 +4034,10 @@ begin
       if v_lines is null then update public.notifications set status = 'skipped', error = 'already_complete' where id = r.id; continue; end if;
       v_subject := '【沃克思】請補資料：' || r.event_name;
       v_text := '要在系統看到「' || r.event_name || '」的薪資單，還需要你補上：' || v_lines || E'\n' || '請登入補齊：' || v_site;
+    elsif r.kind = 'post' then
+      if r.body is null then update public.notifications set status = 'skipped', error = 'unsupported' where id = r.id; continue; end if;
+      v_subject := '【沃克思】崗位安排：' || r.event_name;
+      v_text := regexp_replace(r.body, '^【沃克思】', '');
     else
       update public.notifications set status = 'skipped', error = 'unsupported' where id = r.id; continue;
     end if;
@@ -4611,7 +4625,7 @@ begin
     begin
       select coalesce(array_agg(distinct x order by x), '{}') into v_kinds from jsonb_array_elements_text(coalesce(p_patch->'kinds', '[]'::jsonb)) x;
     exception when others then return jsonb_build_object('ok', false, 'error', 'bad_kinds'); end;
-    if not v_kinds <@ array['accepted', 'reminder', 'checkout', 'payslip', 'docs'] then return jsonb_build_object('ok', false, 'error', 'bad_kinds'); end if;
+    if not v_kinds <@ array['accepted', 'reminder', 'checkout', 'payslip', 'docs', 'post'] then return jsonb_build_object('ok', false, 'error', 'bad_kinds'); end if;
     if jsonb_typeof(p_patch->'enabled') is distinct from 'boolean' then return jsonb_build_object('ok', false, 'error', 'bad_value'); end if;
     update public.app_settings set value = case when (p_patch->>'enabled')::boolean then 'true' else 'false' end where key = 'mail_notify';
     update public.app_settings set value = array_to_string(v_kinds, ',') where key = 'mail_notify_kinds';
@@ -4952,3 +4966,396 @@ end $function$
 ;
 revoke all on function public.admin_fee_settings(text, jsonb) from public;
 grant execute on function public.admin_fee_settings(text, jsonb) to anon, authenticated, service_role;
+
+-- 崗位（2026-12-01）：活動現場分工標記（入口、收銀…），每天各自安排、有時段；只是標記，不影響上班時間、時薪、契約
+create table if not exists public.event_posts (
+  id uuid primary key default gen_random_uuid(),
+  event_id uuid not null references public.events(id) on delete cascade,
+  work_date date not null,
+  name text not null check (char_length(name) between 1 and 40),
+  start_time time not null,
+  end_time time not null check (end_time <> start_time),
+  headcount int check (headcount between 1 and 999),
+  meet_place text check (char_length(meet_place) <= 80),
+  meet_time time,
+  leader text check (char_length(leader) <= 60),
+  note text check (char_length(note) <= 300),
+  created_at timestamptz not null default now(),
+  created_by text,
+  unique (event_id, work_date, name, start_time));
+create index if not exists event_posts_event on public.event_posts(event_id, work_date);
+create table if not exists public.post_assignments (
+  post_id uuid not null references public.event_posts(id) on delete cascade,
+  person_id uuid not null references public.people(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  created_by text,
+  primary key (post_id, person_id));
+create index if not exists post_assignments_person on public.post_assignments(person_id);
+-- 每人每天最後一次通知的崗位內容；和目前內容不同就是「有變動、待通知」
+create table if not exists public.post_notice_state (
+  event_id uuid not null references public.events(id) on delete cascade,
+  person_id uuid not null references public.people(id) on delete cascade,
+  work_date date not null,
+  sig text not null,
+  sent_at timestamptz not null default now(),
+  primary key (event_id, person_id, work_date));
+alter table public.event_posts enable row level security;
+alter table public.post_assignments enable row level security;
+alter table public.post_notice_state enable row level security;
+revoke all on public.event_posts, public.post_assignments, public.post_notice_state from anon, authenticated;
+
+alter table public.notifications drop constraint if exists notifications_kind_check;
+alter table public.notifications add constraint notifications_kind_check check (kind = any (array['accepted','reminder','checkout','payslip','test','docs','post']));
+create unique index if not exists notifications_one_pending_post on public.notifications(person_id, event_id, channel) where status = 'pending' and kind = 'post';
+-- 崗位通知預設也寄 Email（給沒綁 LINE 的人）
+update public.app_settings set value = case when value is null then 'accepted,post' when value = '' then 'post' else value || ',post' end where key = 'mail_notify_kinds' and not ('post' = any(string_to_array(coalesce(value, ''), ',')));
+
+-- 一段時間（含跨夜）
+CREATE OR REPLACE FUNCTION public.post_span(p_date date, p_start time, p_end time)
+ RETURNS tsrange
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO ''
+AS $function$
+  select tsrange(p_date + p_start, p_date + p_end + case when p_end <= p_start then interval '1 day' else interval '0' end, '[)') $function$
+;
+
+-- 這個人當天錄取的班次時段（合併）
+CREATE OR REPLACE FUNCTION public.post_person_cover(p_event uuid, p_person uuid, p_date date)
+ RETURNS tsmultirange
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+  select coalesce(range_agg(public.post_span(s.work_date, s.start_time, s.end_time)), '{}'::tsmultirange)
+  from public.application_shifts x join public.applications a on a.id = x.application_id join public.shifts s on s.id = x.shift_id
+  where a.event_id = p_event and a.person_id = p_person and a.status = 'active' and x.status = 'accepted' and s.work_date = p_date $function$
+;
+
+-- 某人某天的崗位內容（通知文字，也當作有沒有變動的比對依據）
+CREATE OR REPLACE FUNCTION public.post_lines(p_event uuid, p_person uuid, p_date date)
+ RETURNS text
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+  select string_agg('・' || to_char(p.start_time, 'HH24:MI') || '–' || to_char(p.end_time, 'HH24:MI') || case when p.end_time <= p.start_time then '（翌日）' else '' end
+      || ' ' || regexp_replace(p.name, '[[:cntrl:]]', ' ', 'g')
+      || coalesce(E'\n　集合：' || nullif(concat_ws(' ', to_char(p.meet_time, 'HH24:MI'), regexp_replace(p.meet_place, '[[:cntrl:]]', ' ', 'g')), ''), '')
+      || coalesce(E'\n　負責人：' || regexp_replace(p.leader, '[[:cntrl:]]', ' ', 'g'), '')
+      || coalesce(E'\n　備註：' || regexp_replace(p.note, '[[:cntrl:]]', ' ', 'g'), ''),
+    E'\n' order by p.start_time, p.name)
+  from public.event_posts p join public.post_assignments pa on pa.post_id = p.id
+  where p.event_id = p_event and pa.person_id = p_person and p.work_date = p_date $function$
+;
+
+-- 有變動、還沒通知的人／天（今天以後）
+CREATE OR REPLACE FUNCTION public.post_changes(p_event uuid)
+ RETURNS TABLE(person_id uuid, work_date date, lines text)
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+  with k as (
+    select distinct pa.person_id, p.work_date from public.event_posts p join public.post_assignments pa on pa.post_id = p.id where p.event_id = p_event
+    union select s.person_id, s.work_date from public.post_notice_state s where s.event_id = p_event)
+  select k.person_id, k.work_date, public.post_lines(p_event, k.person_id, k.work_date)
+  from k left join public.post_notice_state s on s.event_id = p_event and s.person_id = k.person_id and s.work_date = k.work_date
+  where k.work_date >= (now() at time zone 'Asia/Taipei')::date
+    and public.post_lines(p_event, k.person_id, k.work_date) is distinct from s.sig $function$
+;
+
+CREATE OR REPLACE FUNCTION public.admin_posts_core(p_token text, p_event uuid)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+declare e public.events;
+  v_line_on boolean := coalesce(public.setting('line_enabled'), 'true') = 'true';
+  v_mail_on boolean := public.mail_kind_on('post') and nullif(btrim(coalesce(public.setting('mail_webapp_url'), '')), '') is not null and nullif(btrim(coalesce(public.setting('mail_key'), '')), '') is not null;
+begin
+  if public.admin_actor(p_token, 'events') is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
+  select * into e from public.events where id = p_event;
+  if e.id is null then return jsonb_build_object('ok', false, 'error', 'not_found'); end if;
+  return jsonb_build_object('ok', true,
+    'dates', (select jsonb_agg(d::date order by d) from generate_series(e.start_date, coalesce(e.end_date, e.start_date), interval '1 day') d),
+    'posts', coalesce((select jsonb_agg(jsonb_build_object('id', p.id, 'work_date', p.work_date, 'name', p.name,
+        'start', to_char(p.start_time, 'HH24:MI'), 'end', to_char(p.end_time, 'HH24:MI'), 'headcount', p.headcount,
+        'meet_place', p.meet_place, 'meet_time', to_char(p.meet_time, 'HH24:MI'), 'leader', p.leader, 'note', p.note,
+        'people', coalesce((select jsonb_agg(jsonb_build_object('person_id', pa.person_id, 'name', pp.name,
+            'ok', public.post_person_cover(p_event, pa.person_id, p.work_date) @> public.post_span(p.work_date, p.start_time, p.end_time)) order by pp.name)
+          from public.post_assignments pa join public.people pp on pp.id = pa.person_id where pa.post_id = p.id), '[]'::jsonb))
+        order by p.work_date, p.start_time, p.name) from public.event_posts p where p.event_id = p_event), '[]'::jsonb),
+    -- 每天已錄取的人；notify_via＝這次發送會走的管道（不含地址，沒有人員權限也看得到）
+    'people', coalesce((select jsonb_agg(jsonb_build_object('work_date', z.work_date, 'person_id', z.person_id, 'name', pp.name, 'phone', pp.phone,
+        'notify_via', case when pp.line_user_id is not null and v_line_on then 'line'
+                        when lower(btrim(coalesce(pp.email, ''))) ~ '^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$' and v_mail_on then 'mail' else 'manual' end,
+        'shifts', z.shifts) order by z.work_date, pp.name)
+      from (select s.work_date, a.person_id, string_agg(to_char(s.start_time, 'HH24:MI') || '–' || to_char(s.end_time, 'HH24:MI') || coalesce(' ' || s.role, ''), '、' order by s.start_time) shifts
+            from public.application_shifts x join public.applications a on a.id = x.application_id join public.shifts s on s.id = x.shift_id
+            where a.event_id = p_event and a.status = 'active' and x.status = 'accepted' group by s.work_date, a.person_id) z
+      join public.people pp on pp.id = z.person_id), '[]'::jsonb),
+    'changes', coalesce((select jsonb_agg(jsonb_build_object('person_id', c.person_id, 'work_date', c.work_date)) from public.post_changes(p_event) c), '[]'::jsonb),
+    -- 近 7 天沒送達的崗位通知（之後沒有再發成功或待發的）
+    'undelivered', coalesce((select jsonb_agg(jsonb_build_object('name', pp.name, 'channel', n.channel, 'error', n.error, 'at', n.created_at) order by n.created_at desc)
+      from public.notifications n join public.people pp on pp.id = n.person_id
+      where n.event_id = p_event and n.kind = 'post' and n.status in ('failed', 'skipped') and n.created_at > now() - interval '7 days'
+        and not exists (select 1 from public.notifications m where m.event_id = n.event_id and m.person_id = n.person_id and m.kind = 'post'
+                        and m.status in ('pending', 'sending', 'sent') and m.created_at > n.created_at)), '[]'::jsonb));
+end $function$
+;
+
+CREATE OR REPLACE FUNCTION public.admin_posts(p_token text, p_event uuid)
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO ''
+AS $function$ select public.admin_redact(p_token, public.admin_posts_core(p_token, p_event)) $function$
+;
+
+-- 檢查並整理崗位欄位（新增、修改共用）；錯誤時回傳 {error}
+CREATE OR REPLACE FUNCTION public.post_clean(p_data jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ IMMUTABLE
+ SET search_path TO ''
+AS $function$
+declare v_start time; v_end time; v_meet time; v_head int; t text;
+begin
+  if p_data is null or jsonb_typeof(p_data) <> 'object' then return jsonb_build_object('error', 'bad_value'); end if;
+  begin
+    v_start := (p_data->>'start')::time; v_end := (p_data->>'end')::time;
+    v_meet := nullif(btrim(coalesce(p_data->>'meet_time', '')), '')::time;
+    v_head := nullif(btrim(coalesce(p_data->>'headcount', '')), '')::int;
+  exception when others then return jsonb_build_object('error', 'bad_time'); end;
+  if v_start is null or v_end is null or v_start = v_end then return jsonb_build_object('error', 'bad_time'); end if;
+  if v_head is not null and (v_head < 1 or v_head > 999) then return jsonb_build_object('error', 'bad_headcount'); end if;
+  foreach t in array array['meet_place', 'leader', 'note'] loop
+    if jsonb_typeof(p_data->t) not in ('string', 'null') and p_data ? t then return jsonb_build_object('error', 'bad_value'); end if;
+  end loop;
+  if char_length(btrim(coalesce(p_data->>'meet_place', ''))) > 80 or char_length(btrim(coalesce(p_data->>'leader', ''))) > 60
+     or char_length(btrim(coalesce(p_data->>'note', ''))) > 300 then return jsonb_build_object('error', 'too_long'); end if;
+  return jsonb_build_object('start', v_start, 'end', v_end, 'meet_time', v_meet, 'headcount', v_head,
+    'meet_place', nullif(btrim(coalesce(p_data->>'meet_place', '')), ''), 'leader', nullif(btrim(coalesce(p_data->>'leader', '')), ''),
+    'note', nullif(btrim(coalesce(p_data->>'note', '')), ''));
+end $function$
+;
+
+-- 批量新增崗位：多個名稱 × 多天，共用同一組時段與設定；同一天同名同開始時間的略過
+CREATE OR REPLACE FUNCTION public.admin_posts_create(p_token text, p_event uuid, p_data jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+declare v_actor text := public.admin_actor(p_token, 'events'); e public.events; c jsonb; v_names text[]; v_dates date[]; n text; d date; v_made int := 0; v_skip jsonb := '[]'::jsonb; v_id uuid;
+begin
+  if v_actor is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
+  select * into e from public.events where id = p_event for update;
+  if e.id is null then return jsonb_build_object('ok', false, 'error', 'not_found'); end if;
+  c := public.post_clean(p_data);
+  if c ? 'error' then return jsonb_build_object('ok', false, 'error', c->>'error'); end if;
+  if jsonb_typeof(p_data->'names') <> 'array' or jsonb_typeof(p_data->'dates') <> 'array' then return jsonb_build_object('ok', false, 'error', 'bad_value'); end if;
+  if exists (select 1 from jsonb_array_elements(p_data->'names') x where jsonb_typeof(x) <> 'string') then return jsonb_build_object('ok', false, 'error', 'bad_name'); end if;
+  select coalesce(array_agg(distinct btrim(x)), '{}') into v_names from jsonb_array_elements_text(p_data->'names') x where btrim(x) <> '';
+  if cardinality(v_names) = 0 or cardinality(v_names) > 30 or exists (select 1 from unnest(v_names) x where char_length(x) > 40) then return jsonb_build_object('ok', false, 'error', 'bad_name'); end if;
+  begin
+    select coalesce(array_agg(distinct x::date), '{}') into v_dates from jsonb_array_elements_text(p_data->'dates') x;
+  exception when others then return jsonb_build_object('ok', false, 'error', 'bad_date'); end;
+  if cardinality(v_dates) = 0 or cardinality(v_dates) > 60
+     or exists (select 1 from unnest(v_dates) x where x < e.start_date or x > coalesce(e.end_date, e.start_date)) then return jsonb_build_object('ok', false, 'error', 'bad_date'); end if;
+  foreach d in array v_dates loop
+    foreach n in array v_names loop
+      insert into public.event_posts(event_id, work_date, name, start_time, end_time, headcount, meet_place, meet_time, leader, note, created_by)
+      values (p_event, d, n, (c->>'start')::time, (c->>'end')::time, (c->>'headcount')::int, c->>'meet_place', (c->>'meet_time')::time, c->>'leader', c->>'note', v_actor)
+      on conflict (event_id, work_date, name, start_time) do nothing returning id into v_id;
+      if v_id is null then v_skip := v_skip || jsonb_build_object('date', d, 'name', n); else v_made := v_made + 1; end if;
+      v_id := null;
+    end loop;
+  end loop;
+  insert into public.audit_log(actor, action, table_name, row_id, detail) values (v_actor, 'posts_created', 'events', p_event, jsonb_build_object('names', v_names, 'dates', v_dates, 'made', v_made));
+  return jsonb_build_object('ok', true, 'created', v_made, 'skipped', v_skip);
+end $function$
+;
+
+-- 檢查某崗位目前排的人：都在當天錄取時段內、和本人其他崗位不重疊、不超過人數
+CREATE OR REPLACE FUNCTION public.post_conflicts(p_post uuid)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+declare p public.event_posts; v_span tsrange;
+begin
+  select * into p from public.event_posts where id = p_post;
+  v_span := public.post_span(p.work_date, p.start_time, p.end_time);
+  return jsonb_build_object(
+    'outside', coalesce((select jsonb_agg(pp.name order by pp.name) from public.post_assignments pa join public.people pp on pp.id = pa.person_id
+       where pa.post_id = p.id and not (public.post_person_cover(p.event_id, pa.person_id, p.work_date) @> v_span)), '[]'::jsonb),
+    'overlap', coalesce((select jsonb_agg(distinct pp.name) from public.post_assignments pa join public.people pp on pp.id = pa.person_id
+       where pa.post_id = p.id and exists (select 1 from public.post_assignments pb join public.event_posts q on q.id = pb.post_id
+         where pb.person_id = pa.person_id and q.event_id = p.event_id and q.id <> p.id and public.post_span(q.work_date, q.start_time, q.end_time) && v_span)), '[]'::jsonb),
+    'over', p.headcount is not null and (select count(*) from public.post_assignments where post_id = p.id) > p.headcount);
+end $function$
+;
+
+-- 修改或刪除崗位；只擋這次修改造成的新問題（原本就需要重新安排的人不擋）
+CREATE OR REPLACE FUNCTION public.admin_post_update(p_token text, p_post uuid, p_data jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+declare v_actor text := public.admin_actor(p_token, 'events'); p public.event_posts; c jsonb; v_name text; k0 jsonb; k jsonb; v_new jsonb;
+begin
+  if v_actor is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
+  select * into p from public.event_posts where id = p_post;
+  if p.id is null then return jsonb_build_object('ok', false, 'error', 'not_found'); end if;
+  perform pg_advisory_xact_lock(hashtext('posts:' || p.event_id));
+  if p_data is not null and jsonb_typeof(p_data) = 'object' and (p_data->>'delete') = 'true' then
+    delete from public.event_posts where id = p_post;
+    insert into public.audit_log(actor, action, table_name, row_id, detail) values (v_actor, 'post_deleted', 'event_posts', p_post, jsonb_build_object('event', p.event_id, 'name', p.name, 'date', p.work_date));
+    return jsonb_build_object('ok', true, 'deleted', true);
+  end if;
+  c := public.post_clean(p_data);
+  if c ? 'error' then return jsonb_build_object('ok', false, 'error', c->>'error'); end if;
+  v_name := btrim(coalesce(p_data->>'name', ''));
+  if v_name = '' or char_length(v_name) > 40 then return jsonb_build_object('ok', false, 'error', 'bad_name'); end if;
+  k0 := public.post_conflicts(p_post);
+  begin
+    update public.event_posts set name = v_name, start_time = (c->>'start')::time, end_time = (c->>'end')::time, headcount = (c->>'headcount')::int,
+      meet_place = c->>'meet_place', meet_time = (c->>'meet_time')::time, leader = c->>'leader', note = c->>'note' where id = p_post;
+  exception when unique_violation then return jsonb_build_object('ok', false, 'error', 'duplicate'); end;
+  k := public.post_conflicts(p_post);
+  v_new := jsonb_build_object(
+    'outside', (select coalesce(jsonb_agg(x), '[]'::jsonb) from jsonb_array_elements_text(k->'outside') x where not (k0->'outside') ? x),
+    'overlap', (select coalesce(jsonb_agg(x), '[]'::jsonb) from jsonb_array_elements_text(k->'overlap') x where not (k0->'overlap') ? x),
+    'over', coalesce((k->>'over')::boolean, false) and not coalesce((k0->>'over')::boolean, false));
+  if jsonb_array_length(v_new->'outside') > 0 or jsonb_array_length(v_new->'overlap') > 0 or (v_new->>'over')::boolean then
+    raise exception using errcode = 'P0001', message = 'post_conflict', detail = v_new::text;
+  end if;
+  insert into public.audit_log(actor, action, table_name, row_id, detail) values (v_actor, 'post_updated', 'event_posts', p_post, p_data);
+  return jsonb_build_object('ok', true);
+exception when sqlstate 'P0001' then
+  if sqlerrm = 'post_conflict' then
+    get stacked diagnostics v_name = pg_exception_detail;
+    return jsonb_build_object('ok', false, 'error', 'conflict', 'conflict', v_name::jsonb);
+  end if;
+  raise;
+end $function$
+;
+
+-- 設定某崗位的人員（勾選後儲存）：只能排當天已錄取的人；新排入的人時段要在錄取班次內、不能和本人其他崗位重疊；不超過人數；有問題整筆不存
+CREATE OR REPLACE FUNCTION public.admin_post_assign(p_token text, p_post uuid, p_people uuid[])
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+declare v_actor text := public.admin_actor(p_token, 'events'); p public.event_posts; v_span tsrange; v_ids uuid[]; v_add uuid[]; v_del uuid[];
+  v_no jsonb; v_out jsonb; v_lap jsonb;
+begin
+  if v_actor is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
+  if p_people is null or cardinality(p_people) > 500 then return jsonb_build_object('ok', false, 'error', 'bad_value'); end if;
+  select * into p from public.event_posts where id = p_post;
+  if p.id is null then return jsonb_build_object('ok', false, 'error', 'not_found'); end if;
+  perform pg_advisory_xact_lock(hashtext('posts:' || p.event_id));
+  v_span := public.post_span(p.work_date, p.start_time, p.end_time);
+  select coalesce(array_agg(distinct x), '{}') into v_ids from unnest(p_people) x where x is not null;
+  if p.headcount is not null and cardinality(v_ids) > p.headcount then
+    return jsonb_build_object('ok', false, 'error', 'over', 'headcount', p.headcount, 'count', cardinality(v_ids));
+  end if;
+  select coalesce(array_agg(x), '{}') into v_add from unnest(v_ids) x where not exists (select 1 from public.post_assignments where post_id = p_post and person_id = x);
+  select coalesce(array_agg(person_id), '{}') into v_del from public.post_assignments where post_id = p_post and not (person_id = any(v_ids));
+  select jsonb_agg(coalesce(pp.name, '（不明）') order by pp.name) filter (where public.post_person_cover(p.event_id, x, p.work_date) = '{}'::tsmultirange),
+         jsonb_agg(pp.name order by pp.name) filter (where public.post_person_cover(p.event_id, x, p.work_date) <> '{}'::tsmultirange
+                                                   and not (public.post_person_cover(p.event_id, x, p.work_date) @> v_span)),
+         jsonb_agg(pp.name order by pp.name) filter (where exists (select 1 from public.post_assignments pb join public.event_posts q on q.id = pb.post_id
+                                                   where pb.person_id = x and q.event_id = p.event_id and q.id <> p.id and public.post_span(q.work_date, q.start_time, q.end_time) && v_span))
+    into v_no, v_out, v_lap
+  from unnest(v_add) x left join public.people pp on pp.id = x;
+  if v_no is not null then return jsonb_build_object('ok', false, 'error', 'not_accepted', 'names', v_no); end if;
+  if v_out is not null or v_lap is not null then
+    return jsonb_build_object('ok', false, 'error', 'conflict', 'conflict', jsonb_build_object('outside', coalesce(v_out, '[]'::jsonb), 'overlap', coalesce(v_lap, '[]'::jsonb)));
+  end if;
+  delete from public.post_assignments where post_id = p_post and person_id = any(v_del);
+  insert into public.post_assignments(post_id, person_id, created_by) select p_post, x, v_actor from unnest(v_add) x;
+  if cardinality(v_add) + cardinality(v_del) > 0 then
+    insert into public.audit_log(actor, action, table_name, row_id, detail) values (v_actor, 'post_assigned', 'event_posts', p_post,
+      jsonb_build_object('event', p.event_id, 'added', to_jsonb(v_add), 'removed', to_jsonb(v_del)));
+  end if;
+  return jsonb_build_object('ok', true, 'added', cardinality(v_add), 'removed', cardinality(v_del));
+end $function$
+;
+
+-- 發送崗位通知：只通知有變動、還沒通知過的人；有綁 LINE 發 LINE，否則寄 Email，都沒有的列出來請管理員自行聯絡
+-- p_dry = true 只計算人數，不送出；送出後約 2 分鐘才發，期間再按一次只會更新內容、不重複發
+CREATE OR REPLACE FUNCTION public.admin_posts_send(p_token text, p_event uuid, p_dry boolean)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+declare v_actor text := public.admin_actor(p_token, 'events'); e public.events; r record; v_body text; v_ch text; v_line int := 0; v_mail int := 0;
+  v_manual jsonb := '[]'::jsonb; v_people int := 0; v_site text := public.setting('site_url');
+  v_line_on boolean := coalesce(public.setting('line_enabled'), 'true') = 'true';
+  v_mail_on boolean := public.mail_kind_on('post') and nullif(btrim(coalesce(public.setting('mail_webapp_url'), '')), '') is not null and nullif(btrim(coalesce(public.setting('mail_key'), '')), '') is not null;
+  v_wd text[] := array['日','一','二','三','四','五','六'];
+begin
+  if v_actor is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
+  if p_dry is null then return jsonb_build_object('ok', false, 'error', 'bad_value'); end if;
+  select * into e from public.events where id = p_event;
+  if e.id is null then return jsonb_build_object('ok', false, 'error', 'not_found'); end if;
+  if not p_dry then perform pg_advisory_xact_lock(hashtext('posts:' || p_event)); end if;
+  for r in select c.person_id, pp.name, pp.phone, pp.line_user_id is not null as linked,
+             lower(btrim(coalesce(pp.email, ''))) ~ '^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$' as has_email,
+             string_agg(to_char(c.work_date, 'MM/DD') || '（' || v_wd[extract(dow from c.work_date)::int + 1] || '）' || E'\n' || coalesce(c.lines, '崗位已取消'), E'\n' order by c.work_date) as days
+           from public.post_changes(p_event) c join public.people pp on pp.id = c.person_id
+           group by c.person_id, pp.name, pp.phone, pp.line_user_id, pp.email order by pp.name loop
+    v_people := v_people + 1;
+    v_ch := case when r.linked and v_line_on then 'line' when r.has_email and v_mail_on then 'mail' end;
+    if v_ch = 'line' then v_line := v_line + 1; elsif v_ch = 'mail' then v_mail := v_mail + 1;
+    else v_manual := v_manual || jsonb_build_object('name', r.name, 'phone', r.phone); end if;
+    if p_dry then continue; end if;
+    if v_ch is not null then
+      v_body := '【沃克思】你在「' || regexp_replace(e.name, '[[:cntrl:]]', ' ', 'g') || '」的崗位安排有更新：' || E'\n' || r.days || coalesce(E'\n\n登入查看：' || v_site, '');
+      update public.notifications set body = v_body, send_after = now() + interval '2 minutes'
+        where person_id = r.person_id and event_id = p_event and channel = v_ch and kind = 'post' and status = 'pending';
+      if not found then
+        insert into public.notifications(person_id, event_id, kind, body, channel, send_after) values (r.person_id, p_event, 'post', v_body, v_ch, now() + interval '2 minutes');
+      end if;
+    end if;
+    delete from public.post_notice_state s where s.event_id = p_event and s.person_id = r.person_id and s.work_date in (select c.work_date from public.post_changes(p_event) c where c.person_id = r.person_id and c.lines is null);
+    insert into public.post_notice_state(event_id, person_id, work_date, sig)
+      select p_event, r.person_id, c.work_date, c.lines from public.post_changes(p_event) c where c.person_id = r.person_id and c.lines is not null
+      on conflict (event_id, person_id, work_date) do update set sig = excluded.sig, sent_at = now();
+  end loop;
+  if not p_dry and v_people > 0 then
+    insert into public.audit_log(actor, action, table_name, row_id, detail) values (v_actor, 'posts_notified', 'events', p_event,
+      jsonb_build_object('people', v_people, 'line', v_line, 'mail', v_mail, 'manual', jsonb_array_length(v_manual)));
+  end if;
+  return public.admin_redact(p_token, jsonb_build_object('ok', true, 'people', v_people, 'line', v_line, 'mail', v_mail, 'manual', v_manual,
+    'line_month', (select count(*) from public.notifications where channel = 'line' and status in ('sent', 'sending')
+                    and sent_at >= date_trunc('month', now() at time zone 'Asia/Taipei') at time zone 'Asia/Taipei'),
+    'line_on', v_line_on, 'mail_on', v_mail_on));
+end $function$
+;
+
+revoke all on function public.post_span(date, time, time) from public, anon, authenticated;
+revoke all on function public.post_person_cover(uuid, uuid, date) from public, anon, authenticated;
+revoke all on function public.post_lines(uuid, uuid, date) from public, anon, authenticated;
+revoke all on function public.post_changes(uuid) from public, anon, authenticated;
+revoke all on function public.post_clean(jsonb) from public, anon, authenticated;
+revoke all on function public.post_conflicts(uuid) from public, anon, authenticated;
+revoke all on function public.admin_posts_core(text, uuid) from public, anon, authenticated;
+revoke all on function public.admin_posts(text, uuid) from public;
+revoke all on function public.admin_posts_create(text, uuid, jsonb) from public;
+revoke all on function public.admin_post_update(text, uuid, jsonb) from public;
+revoke all on function public.admin_post_assign(text, uuid, uuid[]) from public;
+revoke all on function public.admin_posts_send(text, uuid, boolean) from public;
+grant execute on function public.admin_posts(text, uuid) to anon, authenticated, service_role;
+grant execute on function public.admin_posts_create(text, uuid, jsonb) to anon, authenticated, service_role;
+grant execute on function public.admin_post_update(text, uuid, jsonb) to anon, authenticated, service_role;
+grant execute on function public.admin_post_assign(text, uuid, uuid[]) to anon, authenticated, service_role;
+grant execute on function public.admin_posts_send(text, uuid, boolean) to anon, authenticated, service_role;
