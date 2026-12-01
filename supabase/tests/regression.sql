@@ -157,9 +157,11 @@ begin
   perform public.notify_batch(50);
   if (select status from public.notifications where id = nid) <> 'failed' then fails := fails || ' [12g stuck notification not failed]'; end if;
 
-  -- 13. 匯款清單：沒有帳號的人被擋下
+  -- 13. 匯款清單：沒有帳號的人被擋下（報名輔助函式會替測試人員補帳戶，這裡先清掉再還原）
+  update public.people set bank_account = null where id = p1;
   r := public.admin_payout(atok, ev);
   if (select x->>'hold' from jsonb_array_elements(r->'rows') x where x->>'national_id' = 'Z999990001') is distinct from 'bad_account' then fails := fails || ' [13 payout hold missing]'; end if;
+  update public.people set bank_account = '123456789012' where id = p1;
 
   -- 14. 管理員密碼至少 8 個字（設定碼、新增、重設、自己改）
   insert into public.admin_setup_codes(code_hash, expires_at) values (encode(extensions.digest('regress-code-8', 'sha256'), 'hex'), now() + interval '1 hour');
@@ -880,7 +882,7 @@ begin
   end;
 
   -- 46：督導（活動權限）看不到時薪、投保薪資、電話、完整身分證；不能改薪資欄位、看契約、記名冊匯出；只有今日權限只能看今天的活動
-  declare e46 uuid; e46o uuid; p46 uuid; h46 uuid; ap46 uuid; stok46 text := encode(extensions.gen_random_bytes(16), 'hex'); d46 date := (now() at time zone 'Asia/Taipei')::date; t46 text;
+  declare e46 uuid; e46o uuid; p46 uuid; h46 uuid; ap46 uuid; stok46 text := encode(extensions.gen_random_bytes(16), 'hex'); d46 date := (now() at time zone 'Asia/Taipei')::date; t46 text; perms46 text[];
   begin
     insert into public.admins(username, password_hash, role_id) values ('regression-sup46', 'x', (select id from public.admin_roles where name = '督導'));
     insert into public.admin_sessions(token_hash, admin_id, expires_at) select encode(extensions.digest(stok46, 'sha256'), 'hex'), id, now() + interval '1 hour' from public.admins where username = 'regression-sup46';
@@ -904,10 +906,13 @@ begin
     if public.admin_contract(stok46, ap46)->>'error' is distinct from 'session' then fails := fails || ' [46e contract]'; end if;
     if public.admin_log_export(stok46, 'insurance_roster', 1, '{}')->>'error' is distinct from 'session' or (public.admin_log_export(stok46, 'accepted_list', 1, '{}')->>'ok')::boolean is not true then fails := fails || ' [46f export]'; end if;
     if (public.admin_overview(stok46)->'employer') ? 'tax_id' then fails := fails || ' [46g employer]'; end if;
+    select perms into perms46 from public.admin_roles where name = '督導';
     update public.admin_roles set perms = array['today'] where name = '督導';
     if public.admin_attendance(stok46, e46o)->>'error' is distinct from 'not_today' or public.admin_event_staff(stok46, e46o)->>'error' is distinct from 'not_today'
        or public.admin_checkin_roster(stok46, e46o)->>'error' is distinct from 'not_today' then fails := fails || ' [46h today scope]'; end if;
     if (public.admin_attendance(stok46, e46)->>'ok')::boolean is not true then fails := fails || ' [46i today ok]'; end if;
+    -- 還原督導權限，後面幾組（54、57、58）要用原本的督導
+    update public.admin_roles set perms = perms46 where name = '督導';
     if has_function_privilege('anon', 'public.admin_recruit_core(text,uuid)', 'execute') or has_function_privilege('anon', 'public.admin_redact(text,jsonb)', 'execute')
        or not has_function_privilege('anon', 'public.admin_recruit(text,uuid)', 'execute') then fails := fails || ' [46j grants]'; end if;
     delete from public.attendance where event_id = e46;
