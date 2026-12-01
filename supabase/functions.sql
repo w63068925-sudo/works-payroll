@@ -2170,7 +2170,7 @@ begin
     || '五、發薪：甲方' || case when e.pay_date is not null then '於 ' || to_char(e.pay_date, 'YYYY/MM/DD') when e.pay_within_days is not null then '於活動結束後 ' || e.pay_within_days || ' 日內' else '於活動結束後依甲方通知之日期' end
     || case when e.pay_method = 'cash' then '以現金當面發給乙方並由乙方簽收' else '將工資匯入乙方本人帳戶' end
     || '，並於系統提供工資各項目計算方式明細，乙方可隨時查閱及列印。'
-    || case when e.pay_method = 'cash' then '' else '乙方帳戶如非系統「我的資料」頁所列免收手續費之銀行，每次跨行匯款手續費新臺幣 15 元由乙方負擔，自當次工資中扣除。' end || E'\n'
+    || case when e.pay_method = 'cash' then '' else '乙方帳戶如非系統「我的資料」頁所列免收手續費之銀行，每次跨行匯款手續費新臺幣 ' || public.transfer_fee_amount() || ' 元由乙方負擔，自當次工資中扣除。' end || E'\n'
     || '六、保險與退休金：甲方依法為勞工投保勞工保險、就業保險及職業災害保險，乙方應自付之保費自工資中扣除；甲方並依勞工退休金條例提繳退休金。' || E'\n'
     || '七、出勤紀錄：乙方應於現場以 QR 碼簽到、簽退。出勤紀錄依法保存五年，乙方得隨時申請副本。' || E'\n'
     || '八、請假與異動：乙方如無法出勤，應儘速於排定日前通知甲方。甲方如需取消或變更排班，應事先通知乙方。' || E'\n'
@@ -4876,6 +4876,16 @@ $function$
 revoke all on function public.payroll_contract_text_for_v3(uuid, uuid, uuid[]) from public, anon, authenticated;
 revoke all on function public.payroll_contract_text_v3(uuid) from public, anon, authenticated;
 
+-- 跨行匯款手續費金額（2026-12-01 定為 30 元）：計費、契約、畫面都讀這裡
+CREATE OR REPLACE FUNCTION public.transfer_fee_amount()
+ RETURNS numeric
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO ''
+AS $function$ select 30::numeric $function$
+;
+revoke all on function public.transfer_fee_amount() from public, anon, authenticated;
+
 -- 免收跨行手續費的銀行（後台 設定 › 匯款手續費 勾選），預設華南銀行
 insert into public.app_settings(key, value) values ('fee_free_banks', '008') on conflict (key) do nothing;
 
@@ -4890,14 +4900,14 @@ AS $function$
 ;
 revoke all on function public.fee_free_banks() from public, anon, authenticated;
 
--- 跨行匯款手續費：轉帳到不在免收名單的銀行扣 15 元；現金不扣；還沒有銀行代碼的先不扣
+-- 跨行匯款手續費：轉帳到不在免收名單的銀行扣 transfer_fee_amount() 元；現金不扣；還沒有銀行代碼的先不扣
 CREATE OR REPLACE FUNCTION public.transfer_fee(p_bank_code text, p_pay_method text)
  RETURNS numeric
  LANGUAGE sql
  STABLE
  SET search_path TO ''
 AS $function$
-  select (case when p_pay_method = 'transfer' and coalesce(p_bank_code, '') ~ '^\d{3}$' and not (p_bank_code = any(public.fee_free_banks())) then 15 else 0 end)::numeric $function$
+  select (case when p_pay_method = 'transfer' and coalesce(p_bank_code, '') ~ '^\d{3}$' and not (p_bank_code = any(public.fee_free_banks())) then public.transfer_fee_amount() else 0 end)::numeric $function$
 ;
 revoke all on function public.transfer_fee(text, text) from public, anon, authenticated;
 
@@ -4908,7 +4918,7 @@ CREATE OR REPLACE FUNCTION public.payroll_fee_info()
  STABLE SECURITY DEFINER
  SET search_path TO ''
 AS $function$
-  select jsonb_build_object('fee', 15, 'free', to_jsonb(public.fee_free_banks())) $function$
+  select jsonb_build_object('fee', public.transfer_fee_amount(), 'free', to_jsonb(public.fee_free_banks())) $function$
 ;
 revoke all on function public.payroll_fee_info() from public;
 grant execute on function public.payroll_fee_info() to anon, authenticated, service_role;
@@ -4936,7 +4946,7 @@ begin
     end loop;
     insert into public.audit_log(actor, action, table_name, detail) values (v_actor, 'fee_settings', 'app_settings', jsonb_build_object('free', v_codes, 'old', v_old));
   end if;
-  return jsonb_build_object('ok', true, 'fee', 15, 'free', to_jsonb(public.fee_free_banks()), 'drafts_checked', v_n,
+  return jsonb_build_object('ok', true, 'fee', public.transfer_fee_amount(), 'free', to_jsonb(public.fee_free_banks()), 'drafts_checked', v_n,
     'drafts', (select count(*) from public.payslips s where s.status = 'draft' and s.generated));
 end $function$
 ;

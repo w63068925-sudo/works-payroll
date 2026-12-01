@@ -478,7 +478,7 @@ const BANKS = [['004', '臺灣銀行'], ['005', '土地銀行'], ['006', '合作
   ['103', '新光銀行'], ['108', '陽信銀行'], ['118', '板信銀行'], ['147', '三信銀行'], ['700', '中華郵政'], ['803', '聯邦銀行'], ['805', '遠東銀行'], ['806', '元大銀行'], ['807', '永豐銀行'],
   ['808', '玉山銀行'], ['809', '凱基銀行'], ['810', '星展銀行'], ['812', '台新銀行'], ['816', '安泰銀行'], ['822', '中國信託'], ['823', '將來銀行'], ['824', '連線銀行'], ['826', '樂天銀行']];
 // 活動的薪資發放方式：轉帳要求匯款帳戶與存摺封面；現金不需要（需活動薪資權限才顯示）
-const PAYM_HTML = (id, v) => `<div><label for="${id}">薪資發放方式</label><select id="${id}"><option value="transfer" ${v !== 'cash' ? 'selected' : ''}>轉帳（工讀生要填匯款帳戶、上傳存摺封面；不在免手續費名單的銀行扣跨行手續費 15 元，名單在 設定 › 匯款手續費）</option><option value="cash" ${v === 'cash' ? 'selected' : ''}>現金（不需要匯款帳戶與存摺）</option></select></div>`;
+const PAYM_HTML = (id, v) => `<div><label for="${id}">薪資發放方式</label><select id="${id}"><option value="transfer" ${v !== 'cash' ? 'selected' : ''}>轉帳（工讀生要填匯款帳戶、上傳存摺封面；不在免手續費名單的銀行扣跨行手續費 30 元，名單在 設定 › 匯款手續費）</option><option value="cash" ${v === 'cash' ? 'selected' : ''}>現金（不需要匯款帳戶與存摺）</option></select></div>`;
 // 編輯活動基本資料：名稱、日期、地點、說明（時薪、發薪日等在各步驟裡設定）
 async function toggleEditEvent(e, step) {
   const box = $('joinbox');
@@ -2012,7 +2012,7 @@ async function viewSettings(tab) {
       <label for="wd">生效日</label><input id="wd" type="date" required><label for="wh">每小時最低工資</label><input id="wh" type="text" inputmode="decimal" required>
       <label for="wm">每月最低工資</label><input id="wm" type="text" inputmode="numeric" required><div id="dm" style="margin-top:12px"></div><button class="btn block">儲存</button></form></div>`;
   } else if (tab === 'fees') {
-    // 免收跨行手續費的銀行：勾選的不扣，沒勾選的轉帳每次扣 15 元
+    // 免收跨行手續費的銀行：勾選的不扣，沒勾選的轉帳每次扣 30 元
     const r = await rpc('admin_fee_settings', { p_patch: null });
     const free = new Set(r.free || []);
     const extra = (r.free || []).filter(c => !BANKS.some(([b]) => b === c));

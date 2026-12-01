@@ -1117,7 +1117,7 @@ begin
     if exists (select 1 from public.data_issues where person_id = p54 and event_id = e54 and code = 'no_bank_account' and not resolved) then fails := fails || ' [54n cash no bank warning]'; end if;
   end;
 
-  -- 55. 跨行匯款手續費：依出勤產生的薪資單，非華南銀行轉帳扣 15 元；華南、現金不扣；改銀行或發放方式會同步；人工匯入與已發布的不因改銀行而變
+  -- 55. 跨行匯款手續費：依出勤產生的薪資單，非華南銀行轉帳扣 30 元；華南、現金不扣；改銀行或發放方式會同步；人工匯入與已發布的不因改銀行而變
   declare p55 uuid; e55 uuid; s55 uuid; m55 uuid; g55 jsonb; d55 date := v_today + 45;
     fee55 numeric; ded55 numeric; net55 numeric; gross55 numeric;
   begin
@@ -1127,14 +1127,14 @@ begin
     g55 := public.payslip_regenerate(e55, p55); s55 := (g55->>'id')::uuid;
     select coalesce(sum(amount) filter (where code = 'transfer_fee'), 0), sum(amount) filter (where kind = 'deduction') into fee55, ded55 from public.payslip_items where payslip_id = s55;
     select gross, deductions, net into gross55, ded55, net55 from public.payslips where id = s55;
-    if fee55 <> 15 or ded55 is distinct from (select sum(amount) from public.payslip_items where payslip_id = s55 and kind = 'deduction') or net55 <> gross55 - ded55 then fails := fails || ' [55a fee on other bank]'; end if;
+    if fee55 <> 30 or ded55 is distinct from (select sum(amount) from public.payslip_items where payslip_id = s55 and kind = 'deduction') or net55 <> gross55 - ded55 then fails := fails || ' [55a fee on other bank]'; end if;
     if (g55->>'net')::numeric is distinct from net55 then fails := fails || ' [55b regenerate net]'; end if;
     update public.people set bank_code = '008' where id = p55;
-    if exists (select 1 from public.payslip_items where payslip_id = s55 and code = 'transfer_fee') or (select net from public.payslips where id = s55) <> net55 + 15 then fails := fails || ' [55c huanan no fee]'; end if;
+    if exists (select 1 from public.payslip_items where payslip_id = s55 and code = 'transfer_fee') or (select net from public.payslips where id = s55) <> net55 + 30 then fails := fails || ' [55c huanan no fee]'; end if;
     update public.people set bank_code = '822' where id = p55;
     if (select net from public.payslips where id = s55) <> net55 or (select count(*) from public.payslip_items where payslip_id = s55 and code = 'transfer_fee') <> 1 then fails := fails || ' [55d fee back]'; end if;
     perform public.admin_set_pay_method(atok, array[s55], 'cash');
-    if exists (select 1 from public.payslip_items where payslip_id = s55 and code = 'transfer_fee') or (select net from public.payslips where id = s55) <> net55 + 15 then fails := fails || ' [55e cash no fee]'; end if;
+    if exists (select 1 from public.payslip_items where payslip_id = s55 and code = 'transfer_fee') or (select net from public.payslips where id = s55) <> net55 + 30 then fails := fails || ' [55e cash no fee]'; end if;
     perform public.admin_set_pay_method(atok, array[s55], 'transfer');
     if (select net from public.payslips where id = s55) <> net55 then fails := fails || ' [55f transfer fee back]'; end if;
     update public.payslips set status = 'published' where id = s55;
@@ -1142,12 +1142,12 @@ begin
     if (select net from public.payslips where id = s55) <> net55 then fails := fails || ' [55g published frozen on bank change]'; end if;
     update public.people set bank_code = '822' where id = p55;
     perform public.admin_set_pay_method(atok, array[s55], 'cash');
-    if (select net from public.payslips where id = s55) <> net55 + 15 then fails := fails || ' [55h published method change]'; end if;
+    if (select net from public.payslips where id = s55) <> net55 + 30 then fails := fails || ' [55h published method change]'; end if;
     insert into public.payslips(person_id, event_id, gross, deductions, net, status, generated) values (p55, e55, 1000, 0, 1000, 'draft', false) returning id into m55;
     update public.people set bank_code = '700' where id = p55;
     if (select net from public.payslips where id = m55) <> 1000 or exists (select 1 from public.payslip_items where payslip_id = m55) then fails := fails || ' [55i manual untouched]'; end if;
-    if public.transfer_fee('008', 'transfer') <> 0 or public.transfer_fee('822', 'cash') <> 0 or public.transfer_fee(null, 'transfer') <> 0 or public.transfer_fee('822', 'transfer') <> 15 then fails := fails || ' [55j fee rule]'; end if;
-    if exists (select 1 from (values ('anon'), ('authenticated')) r(u), (values ('public.transfer_fee(text,text)'), ('public.payslip_sync_transfer_fee(uuid,boolean)'),
+    if public.transfer_fee('008', 'transfer') <> 0 or public.transfer_fee('822', 'cash') <> 0 or public.transfer_fee(null, 'transfer') <> 0 or public.transfer_fee('822', 'transfer') <> 30 then fails := fails || ' [55j fee rule]'; end if;
+    if exists (select 1 from (values ('anon'), ('authenticated')) r(u), (values ('public.transfer_fee(text,text)'), ('public.transfer_fee_amount()'), ('public.payslip_sync_transfer_fee(uuid,boolean)'),
          ('public.trg_payslip_fee_method()'), ('public.trg_people_fee_bank()')) f(fn) where has_function_privilege(r.u, f.fn, 'execute')) then fails := fails || ' [55k grants]'; end if;
     -- 沒有銀行代碼時先不扣，補上非華南代碼後草稿補扣
     declare q55 uuid; t55 uuid;
@@ -1158,19 +1158,19 @@ begin
       select net into net55 from public.payslips where id = t55;
       if exists (select 1 from public.payslip_items where payslip_id = t55 and code = 'transfer_fee') then fails := fails || ' [55l no bank no fee]'; end if;
       update public.people set bank_code = '812' where id = q55;
-      if (select net from public.payslips where id = t55) <> net55 - 15 or (select count(*) from public.payslip_items where payslip_id = t55 and code = 'transfer_fee') <> 1
+      if (select net from public.payslips where id = t55) <> net55 - 30 or (select count(*) from public.payslip_items where payslip_id = t55 and code = 'transfer_fee') <> 1
          or (select deductions from public.payslips where id = t55) is distinct from (select sum(amount) from public.payslip_items where payslip_id = t55 and kind = 'deduction') then fails := fails || ' [55m fee after bank filled]'; end if;
     end;
   end;
 
-  -- 56. 勞動契約第五條：轉帳活動寫明非華南扣跨行手續費 15 元、現金活動寫現金簽收；加條款前已確認的契約（v3）仍有效；新版確認後活動改發放方式要重新確認
+  -- 56. 勞動契約第五條：轉帳活動寫明非免收銀行扣跨行手續費 30 元、現金活動寫現金簽收；加條款前已確認的契約（v3）仍有效；新版確認後活動改發放方式要重新確認
   declare p56 uuid; q56 uuid; e56 uuid; sh56 uuid; a56 uuid; b56 uuid; d56 date := v_today + 50; t56 text;
   begin
     insert into public.people(national_id, name, profile_source) values ('Z999990066', '測試五六六', 'test') returning id into p56;
     insert into public.events(employer_id, name, start_date, end_date, default_hourly_rate, recruiting, pay_method) values (emp, '回歸56', d56, d56, 200, false, 'transfer') returning id into e56;
     insert into public.shifts(event_id, work_date, start_time, end_time, role, headcount) values (e56, d56, '10:00', '14:00', 'PT', 2) returning id into sh56;
     t56 := public.payroll_contract_text_for(e56, p56, array[sh56]);
-    if position('跨行匯款手續費新臺幣 15 元由乙方負擔' in t56) = 0 or position('免收手續費之銀行' in t56) = 0 or position('全額匯入' in t56) > 0 then fails := fails || ' [56a transfer clause]'; end if;
+    if position('跨行匯款手續費新臺幣 30 元由乙方負擔' in t56) = 0 or position('免收手續費之銀行' in t56) = 0 or position('全額匯入' in t56) > 0 then fails := fails || ' [56a transfer clause]'; end if;
     if position('手續費' in public.payroll_contract_text_for_v3(e56, p56, array[sh56])) > 0 then fails := fails || ' [56b v3 unchanged]'; end if;
     -- 加條款前已確認（舊模板）的契約，重新檢查後仍有效
     insert into public.applications(event_id, person_id, status) values (e56, p56, 'active') returning id into a56;
@@ -1210,10 +1210,10 @@ begin
                where has_function_privilege(r.u, f.fn, 'execute')) then fails := fails || ' [56g grants]'; end if;
   end;
 
-  -- 57. 後台勾選免收手續費的銀行：名單外扣 15 元；改名單後依出勤產生的草稿立即重算、已發布的不動；需要設定權限；契約不寫死銀行名稱
+  -- 57. 後台勾選免收手續費的銀行：名單外扣 30 元；改名單後依出勤產生的草稿立即重算、已發布的不動；需要設定權限；契約不寫死銀行名稱
   declare p57 uuid; e57 uuid; s57 uuid; d57 date := v_today + 55; n57 numeric; r57 jsonb; stok57 text := encode(extensions.gen_random_bytes(16), 'hex');
   begin
-    if (public.payroll_fee_info()->>'fee')::numeric <> 15 or not (public.payroll_fee_info()->'free') ? '008' then fails := fails || ' [57a default huanan]'; end if;
+    if (public.payroll_fee_info()->>'fee')::numeric <> 30 or not (public.payroll_fee_info()->'free') ? '008' then fails := fails || ' [57a default huanan]'; end if;
     insert into public.people(national_id, name, profile_source, bank_code, bank_account) values ('Z999990057', '測試五七', 'test', '700', '123456789057') returning id into p57;
     insert into public.events(employer_id, name, start_date, end_date, default_hourly_rate, recruiting, pay_method) values (emp, '回歸57', d57, d57, 200, false, 'transfer') returning id into e57;
     insert into public.attendance(person_id, event_id, work_date, clock_in, clock_out, source) values (p57, e57, d57, (d57 + time '10:00') at time zone 'Asia/Taipei', (d57 + time '14:00') at time zone 'Asia/Taipei', 'manual');
@@ -1222,10 +1222,10 @@ begin
     if not exists (select 1 from public.payslip_items where payslip_id = s57 and code = 'transfer_fee') then fails := fails || ' [57b post office fee]'; end if;
     r57 := public.admin_fee_settings(atok, jsonb_build_object('free', jsonb_build_array('008', '700', '700')));
     if (r57->>'ok')::boolean is not true or r57->'free' <> '["008", "700"]'::jsonb then fails := fails || ' [57c save ' || r57::text || ']'; end if;
-    if exists (select 1 from public.payslip_items where payslip_id = s57 and code = 'transfer_fee') or (select net from public.payslips where id = s57) <> n57 + 15 then fails := fails || ' [57d draft resynced]'; end if;
+    if exists (select 1 from public.payslip_items where payslip_id = s57 and code = 'transfer_fee') or (select net from public.payslips where id = s57) <> n57 + 30 then fails := fails || ' [57d draft resynced]'; end if;
     update public.payslips set status = 'published' where id = s57;
     perform public.admin_fee_settings(atok, jsonb_build_object('free', jsonb_build_array('008')));
-    if (select net from public.payslips where id = s57) <> n57 + 15 then fails := fails || ' [57e published untouched]'; end if;
+    if (select net from public.payslips where id = s57) <> n57 + 30 then fails := fails || ' [57e published untouched]'; end if;
     if public.admin_fee_settings(atok, jsonb_build_object('free', jsonb_build_array('8')))->>'error' is distinct from 'bad_codes'
        or public.admin_fee_settings(atok, jsonb_build_object('free', '008'))->>'error' is distinct from 'bad_codes'
        or public.admin_fee_settings(atok, jsonb_build_object('free', jsonb_build_array(8)))->>'error' is distinct from 'bad_codes' then fails := fails || ' [57f validation]'; end if;
@@ -1234,7 +1234,7 @@ begin
     -- 銀行表以外的代碼也可以加入免收名單
     update public.people set bank_code = '999' where id = p57;
     perform public.admin_fee_settings(atok, jsonb_build_object('free', jsonb_build_array('008', '999')));
-    if public.transfer_fee('999', 'transfer') <> 0 or public.transfer_fee('700', 'transfer') <> 15 then fails := fails || ' [57l custom code]'; end if;
+    if public.transfer_fee('999', 'transfer') <> 0 or public.transfer_fee('700', 'transfer') <> 30 then fails := fails || ' [57l custom code]'; end if;
     perform public.admin_fee_settings(atok, jsonb_build_object('free', jsonb_build_array('008')));
     insert into public.admins(username, password_hash, role_id) values ('regression-sup57', 'x', (select id from public.admin_roles where name = '督導'));
     insert into public.admin_sessions(token_hash, admin_id, expires_at) select encode(extensions.digest(stok57, 'sha256'), 'hex'), id, now() + interval '1 hour' from public.admins where username = 'regression-sup57';
