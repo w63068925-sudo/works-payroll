@@ -1163,5 +1163,87 @@ begin
     end;
   end;
 
-  if fails = '' then raise exception 'PASS 全部 55 組測試通過'; else raise exception 'FAIL%', fails; end if;
+  -- 56. 勞動契約第五條：轉帳活動寫明非華南扣跨行手續費 15 元、現金活動寫現金簽收；加條款前已確認的契約（v3）仍有效；新版確認後活動改發放方式要重新確認
+  declare p56 uuid; q56 uuid; e56 uuid; sh56 uuid; a56 uuid; b56 uuid; d56 date := v_today + 50; t56 text;
+  begin
+    insert into public.people(national_id, name, profile_source) values ('Z999990066', '測試五六六', 'test') returning id into p56;
+    insert into public.events(employer_id, name, start_date, end_date, default_hourly_rate, recruiting, pay_method) values (emp, '回歸56', d56, d56, 200, false, 'transfer') returning id into e56;
+    insert into public.shifts(event_id, work_date, start_time, end_time, role, headcount) values (e56, d56, '10:00', '14:00', 'PT', 2) returning id into sh56;
+    t56 := public.payroll_contract_text_for(e56, p56, array[sh56]);
+    if position('跨行匯款手續費新臺幣 15 元由乙方負擔' in t56) = 0 or position('免收手續費之銀行' in t56) = 0 or position('全額匯入' in t56) > 0 then fails := fails || ' [56a transfer clause]'; end if;
+    if position('手續費' in public.payroll_contract_text_for_v3(e56, p56, array[sh56])) > 0 then fails := fails || ' [56b v3 unchanged]'; end if;
+    -- 加條款前已確認（舊模板）的契約，重新檢查後仍有效
+    insert into public.applications(event_id, person_id, status) values (e56, p56, 'active') returning id into a56;
+    insert into public.application_shifts(application_id, shift_id, status) values (a56, sh56, 'accepted');
+    t56 := public.payroll_contract_text_v3(a56);
+    update public.applications set contract_accepted_at = now(), contract_text = t56 where id = a56;
+    insert into public.contract_history(application_id, text, text_hash, accepted_at) values (a56, t56, md5(t56), now());
+    perform public.contract_recheck_app(a56);
+    if (select contract_accepted_at from public.applications where id = a56) is null then fails := fails || ' [56c v3 still valid]'; end if;
+    -- 新版確認後，活動改成現金：要重新確認
+    insert into public.people(national_id, name, profile_source) values ('Z999990067', '測試五六七', 'test') returning id into q56;
+    insert into public.applications(event_id, person_id, status) values (e56, q56, 'active') returning id into b56;
+    insert into public.application_shifts(application_id, shift_id, status) values (b56, sh56, 'accepted');
+    t56 := public.payroll_contract_text(b56);
+    update public.applications set contract_accepted_at = now(), contract_text = t56 where id = b56;
+    insert into public.contract_history(application_id, text, text_hash, accepted_at) values (b56, t56, md5(t56), now());
+    perform public.contract_recheck_app(b56);
+    if (select contract_accepted_at from public.applications where id = b56) is null then fails := fails || ' [56d new version valid]'; end if;
+    update public.events set pay_method = 'cash' where id = e56;
+    if (select contract_accepted_at from public.applications where id = b56) is not null then fails := fails || ' [56e method change reconfirm]'; end if;
+    t56 := public.payroll_contract_text(b56);
+    if position('以現金當面發給乙方並由乙方簽收' in t56) = 0 or position('手續費' in t56) > 0 then fails := fails || ' [56f cash clause]'; end if;
+    -- 舊版（v3）確認後活動改發放方式：也要重新確認
+    declare c56 uuid; e56b uuid; sh56b uuid;
+    begin
+      insert into public.events(employer_id, name, start_date, end_date, default_hourly_rate, recruiting, pay_method) values (emp, '回歸56乙', d56, d56, 200, false, 'transfer') returning id into e56b;
+      insert into public.shifts(event_id, work_date, start_time, end_time, role, headcount) values (e56b, d56, '10:00', '14:00', 'PT', 2) returning id into sh56b;
+      insert into public.applications(event_id, person_id, status) values (e56b, p56, 'active') returning id into c56;
+      insert into public.application_shifts(application_id, shift_id, status) values (c56, sh56b, 'accepted');
+      t56 := public.payroll_contract_text_v3(c56);
+      update public.applications set contract_accepted_at = now(), contract_text = t56 where id = c56;
+      insert into public.contract_history(application_id, text, text_hash, accepted_at) values (c56, t56, md5(t56), now());
+      update public.events set pay_method = 'cash' where id = e56b;
+      if (select contract_accepted_at from public.applications where id = c56) is not null then fails := fails || ' [56h v3 method change reconfirm]'; end if;
+    end;
+    if exists (select 1 from (values ('anon'), ('authenticated')) r(u), (values ('public.payroll_contract_text_v3(uuid)'), ('public.payroll_contract_text_for_v3(uuid,uuid,uuid[])')) f(fn)
+               where has_function_privilege(r.u, f.fn, 'execute')) then fails := fails || ' [56g grants]'; end if;
+  end;
+
+  -- 57. 後台勾選免收手續費的銀行：名單外扣 15 元；改名單後依出勤產生的草稿立即重算、已發布的不動；需要設定權限；契約不寫死銀行名稱
+  declare p57 uuid; e57 uuid; s57 uuid; d57 date := v_today + 55; n57 numeric; r57 jsonb; stok57 text := encode(extensions.gen_random_bytes(16), 'hex');
+  begin
+    if (public.payroll_fee_info()->>'fee')::numeric <> 15 or not (public.payroll_fee_info()->'free') ? '008' then fails := fails || ' [57a default huanan]'; end if;
+    insert into public.people(national_id, name, profile_source, bank_code, bank_account) values ('Z999990057', '測試五七', 'test', '700', '123456789057') returning id into p57;
+    insert into public.events(employer_id, name, start_date, end_date, default_hourly_rate, recruiting, pay_method) values (emp, '回歸57', d57, d57, 200, false, 'transfer') returning id into e57;
+    insert into public.attendance(person_id, event_id, work_date, clock_in, clock_out, source) values (p57, e57, d57, (d57 + time '10:00') at time zone 'Asia/Taipei', (d57 + time '14:00') at time zone 'Asia/Taipei', 'manual');
+    s57 := (public.payslip_regenerate(e57, p57)->>'id')::uuid;
+    select net into n57 from public.payslips where id = s57;
+    if not exists (select 1 from public.payslip_items where payslip_id = s57 and code = 'transfer_fee') then fails := fails || ' [57b post office fee]'; end if;
+    r57 := public.admin_fee_settings(atok, jsonb_build_object('free', jsonb_build_array('008', '700', '700')));
+    if (r57->>'ok')::boolean is not true or r57->'free' <> '["008", "700"]'::jsonb then fails := fails || ' [57c save ' || r57::text || ']'; end if;
+    if exists (select 1 from public.payslip_items where payslip_id = s57 and code = 'transfer_fee') or (select net from public.payslips where id = s57) <> n57 + 15 then fails := fails || ' [57d draft resynced]'; end if;
+    update public.payslips set status = 'published' where id = s57;
+    perform public.admin_fee_settings(atok, jsonb_build_object('free', jsonb_build_array('008')));
+    if (select net from public.payslips where id = s57) <> n57 + 15 then fails := fails || ' [57e published untouched]'; end if;
+    if public.admin_fee_settings(atok, jsonb_build_object('free', jsonb_build_array('8')))->>'error' is distinct from 'bad_codes'
+       or public.admin_fee_settings(atok, jsonb_build_object('free', '008'))->>'error' is distinct from 'bad_codes'
+       or public.admin_fee_settings(atok, jsonb_build_object('free', jsonb_build_array(8)))->>'error' is distinct from 'bad_codes' then fails := fails || ' [57f validation]'; end if;
+    if public.admin_fee_settings(atok, '["free"]'::jsonb)->>'error' is distinct from 'bad_codes' or public.admin_fee_settings(atok, '"free"'::jsonb)->>'error' is distinct from 'bad_codes' then fails := fails || ' [57f2 non-object patch]'; end if;
+    if public.payroll_fee_info()->'free' <> '["008"]'::jsonb then fails := fails || ' [57g bad input not saved]'; end if;
+    -- 銀行表以外的代碼也可以加入免收名單
+    update public.people set bank_code = '999' where id = p57;
+    perform public.admin_fee_settings(atok, jsonb_build_object('free', jsonb_build_array('008', '999')));
+    if public.transfer_fee('999', 'transfer') <> 0 or public.transfer_fee('700', 'transfer') <> 15 then fails := fails || ' [57l custom code]'; end if;
+    perform public.admin_fee_settings(atok, jsonb_build_object('free', jsonb_build_array('008')));
+    insert into public.admins(username, password_hash, role_id) values ('regression-sup57', 'x', (select id from public.admin_roles where name = '督導'));
+    insert into public.admin_sessions(token_hash, admin_id, expires_at) select encode(extensions.digest(stok57, 'sha256'), 'hex'), id, now() + interval '1 hour' from public.admins where username = 'regression-sup57';
+    if public.admin_fee_settings(stok57, jsonb_build_object('free', jsonb_build_array('700')))->>'error' is distinct from 'session' or public.payroll_fee_info()->'free' <> '["008"]'::jsonb then fails := fails || ' [57h needs settings perm]'; end if;
+    if public.admin_fee_settings('bad-token', null)->>'error' is distinct from 'session' then fails := fails || ' [57i no session]'; end if;
+    if not has_function_privilege('anon', 'public.payroll_fee_info()', 'execute') or has_function_privilege('anon', 'public.fee_free_banks()', 'execute') then fails := fails || ' [57j grants]'; end if;
+    insert into public.shifts(event_id, work_date, start_time, end_time, role, headcount) values (e57, d57, '10:00', '14:00', 'PT', 1);
+    if coalesce(position('華南' in public.payroll_contract_text_for(e57, p57, array(select id from public.shifts where event_id = e57))), 1) > 0 then fails := fails || ' [57k contract no bank name]'; end if;
+  end;
+
+  if fails = '' then raise exception 'PASS 全部 57 組測試通過'; else raise exception 'FAIL%', fails; end if;
 end $$;

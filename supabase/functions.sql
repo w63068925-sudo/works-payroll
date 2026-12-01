@@ -1306,6 +1306,7 @@ begin
     -- 已確認的內容與新版或舊版模板任一相符就仍有效（換模板本身不讓已確認的契約失效）
     if v_hash is null or (v_hash is distinct from md5(coalesce(public.payroll_contract_text(p_app), ''))
                           and v_hash is distinct from md5(coalesce(public.payroll_contract_text_v2(p_app), ''))
+                          and v_hash is distinct from md5(coalesce(public.payroll_contract_text_v3(p_app), ''))
                           and v_hash is distinct from md5(coalesce(public.payroll_contract_text_v1(p_app), ''))) then
       update public.applications set contract_accepted_at = null, contract_text = null, updated_at = now() where id = p_app;
       a.contract_accepted_at := null;
@@ -2167,7 +2168,9 @@ begin
     || '四、工資：' || case when one_rate then '時薪 ' || trim(to_char(rates[1], 'FM999999990.##')) || ' 元，' else '依上列時薪，' end
     || '甲方按乙方實際簽到退紀錄（記錄至分鐘）計算給付。延長工時、休息日及國定假日出勤，依勞動基準法第 24 條、第 39 條規定加給。工資不低於最低工資。' || E'\n'
     || '五、發薪：甲方' || case when e.pay_date is not null then '於 ' || to_char(e.pay_date, 'YYYY/MM/DD') when e.pay_within_days is not null then '於活動結束後 ' || e.pay_within_days || ' 日內' else '於活動結束後依甲方通知之日期' end
-    || '全額匯入乙方本人帳戶，並於系統提供工資各項目計算方式明細，乙方可隨時查閱及列印。' || E'\n'
+    || case when e.pay_method = 'cash' then '以現金當面發給乙方並由乙方簽收' else '將工資匯入乙方本人帳戶' end
+    || '，並於系統提供工資各項目計算方式明細，乙方可隨時查閱及列印。'
+    || case when e.pay_method = 'cash' then '' else '乙方帳戶如非系統「我的資料」頁所列免收手續費之銀行，每次跨行匯款手續費新臺幣 15 元由乙方負擔，自當次工資中扣除。' end || E'\n'
     || '六、保險與退休金：甲方依法為勞工投保勞工保險、就業保險及職業災害保險，乙方應自付之保費自工資中扣除；甲方並依勞工退休金條例提繳退休金。' || E'\n'
     || '七、出勤紀錄：乙方應於現場以 QR 碼簽到、簽退。出勤紀錄依法保存五年，乙方得隨時申請副本。' || E'\n'
     || '八、請假與異動：乙方如無法出勤，應儘速於排定日前通知甲方。甲方如需取消或變更排班，應事先通知乙方。' || E'\n'
@@ -2863,8 +2866,11 @@ AS $function$
 declare r record;
 begin
   if coalesce(new.end_date, new.start_date) < (now() at time zone 'Asia/Taipei')::date then return new; end if;
-  if (new.name, new.location, new.default_hourly_rate, new.default_break_minutes, new.pay_date, new.pay_within_days, new.employer_id)
-     is distinct from (old.name, old.location, old.default_hourly_rate, old.default_break_minutes, old.pay_date, old.pay_within_days, old.employer_id) then
+  if (new.name, new.location, new.default_hourly_rate, new.default_break_minutes, new.pay_date, new.pay_within_days, new.employer_id, new.pay_method)
+     is distinct from (old.name, old.location, old.default_hourly_rate, old.default_break_minutes, old.pay_date, old.pay_within_days, old.employer_id, old.pay_method) then
+    if new.pay_method is distinct from old.pay_method then
+      update public.applications set contract_accepted_at = null, contract_text = null, updated_at = now() where event_id = new.id and contract_accepted_at is not null;
+    end if;
     for r in select id from public.applications where event_id = new.id and contract_accepted_at is not null order by id loop
       perform public.contract_recheck_app(r.id);
     end loop;
@@ -4746,17 +4752,6 @@ revoke all on function public.trg_payslip_event_pay_method() from public, anon, 
 drop trigger if exists payslip_event_pay_method on public.payslips;
 create trigger payslip_event_pay_method before insert on public.payslips for each row execute function public.trg_payslip_event_pay_method();
 
--- 跨行匯款手續費：公司用華南銀行（008）轉帳，華南不扣，其他銀行扣 15 元；現金不扣；還沒有銀行代碼的先不扣
-CREATE OR REPLACE FUNCTION public.transfer_fee(p_bank_code text, p_pay_method text)
- RETURNS numeric
- LANGUAGE sql
- IMMUTABLE
- SET search_path TO ''
-AS $function$
-  select (case when p_pay_method = 'transfer' and coalesce(p_bank_code, '') ~ '^\d{3}$' and p_bank_code <> '008' then 15 else 0 end)::numeric $function$
-;
-revoke all on function public.transfer_fee(text, text) from public, anon, authenticated;
-
 -- 依出勤產生的薪資單：同步「跨行匯款手續費」扣款列與應扣、實發。只動草稿；改發放方式時連同已發布、未發放的一起改
 -- 人工或舊表匯入的薪資單金額以原表為準，不動
 CREATE OR REPLACE FUNCTION public.payslip_sync_transfer_fee(p_slip uuid, p_allow_published boolean DEFAULT false)
@@ -4821,3 +4816,129 @@ revoke all on function public.trg_people_fee_bank() from public, anon, authentic
 drop trigger if exists people_fee_bank on public.people;
 create trigger people_fee_bank after update of bank_code on public.people for each row
   when (old.bank_code is distinct from new.bank_code) execute function public.trg_people_fee_bank();
+
+-- 2026-12-01 勞動契約第五條加跨行手續費（現金活動寫現金簽收）；加條款前的模板保留為 v3，只供 contract_recheck_app 比對
+CREATE OR REPLACE FUNCTION public.payroll_contract_text_for_v3(p_event uuid, p_person uuid, p_shifts uuid[])
+ RETURNS text
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+declare a public.applications; e public.events; em public.employers; p public.people; lines text; roles text; rates numeric[]; one_rate boolean;
+begin
+  select * into e from public.events where id = p_event;
+  select * into em from public.employers where id = e.employer_id;
+  select * into p from public.people where id = p_person;
+  select array_agg(distinct coalesce(s.rate, e.default_hourly_rate)), string_agg(distinct coalesce(s.role, '活動人員'), '、')
+  into rates, roles
+  from public.shifts s where s.id = any(p_shifts) and s.event_id = p_event;
+  if roles is null then return null; end if;
+  -- 全部班次同一個時薪就寫在第四條；不同時薪時逐行列出
+  one_rate := cardinality(rates) = 1 and rates[1] is not null;
+  select string_agg(format('　%s（%s）%s–%s%s%s', to_char(s.work_date, 'YYYY/MM/DD'),
+      (array['日','一','二','三','四','五','六'])[extract(dow from s.work_date)::int + 1], to_char(s.start_time, 'HH24:MI'), to_char(s.end_time, 'HH24:MI'),
+      case when s.end_time <= s.start_time then '（翌日）' else '' end,
+      case when one_rate then '' else '　時薪 ' || coalesce(trim(to_char(coalesce(s.rate, e.default_hourly_rate), 'FM999999990.##')), '（未定）') || ' 元' end),
+      E'\n' order by s.work_date, s.start_time)
+  into lines
+  from public.shifts s where s.id = any(p_shifts) and s.event_id = p_event;
+  return '短期性僱用勞動契約' || E'\n\n'
+    || '僱用人：' || coalesce(em.legal_name, em.name) || '（下稱甲方）' || E'\n'
+    || coalesce('統一編號：' || nullif(btrim(em.tax_id), '') || E'\n', '')
+    || '受僱人：' || p.name || '（下稱乙方）' || E'\n'
+    || '身分證字號：' || public.payroll_mask_id(p.national_id) || E'\n\n'
+    || '一、工作地點：' || coalesce(nullif(btrim(e.location), ''), '依甲方通知之地點') || E'\n'
+    || '二、工作內容：乙方擔任「' || e.name || '」' || roles || '，從事活動現場相關工作，並遵守現場負責人之合理指揮。' || E'\n'
+    || '三、工作日期與時間：' || E'\n' || lines || E'\n'
+    || '　每日連續工作逾 4 小時，於現場安排休息 ' || greatest(e.default_break_minutes, 30) || ' 分鐘，休息時間不計入工時。' || E'\n'
+    || '四、工資：' || case when one_rate then '時薪 ' || trim(to_char(rates[1], 'FM999999990.##')) || ' 元，' else '依上列時薪，' end
+    || '甲方按乙方實際簽到退紀錄（記錄至分鐘）計算給付。延長工時、休息日及國定假日出勤，依勞動基準法第 24 條、第 39 條規定加給。工資不低於最低工資。' || E'\n'
+    || '五、發薪：甲方' || case when e.pay_date is not null then '於 ' || to_char(e.pay_date, 'YYYY/MM/DD') when e.pay_within_days is not null then '於活動結束後 ' || e.pay_within_days || ' 日內' else '於活動結束後依甲方通知之日期' end
+    || '全額匯入乙方本人帳戶，並於系統提供工資各項目計算方式明細，乙方可隨時查閱及列印。' || E'\n'
+    || '六、保險與退休金：甲方依法為勞工投保勞工保險、就業保險及職業災害保險，乙方應自付之保費自工資中扣除；甲方並依勞工退休金條例提繳退休金。' || E'\n'
+    || '七、出勤紀錄：乙方應於現場以 QR 碼簽到、簽退。出勤紀錄依法保存五年，乙方得隨時申請副本。' || E'\n'
+    || '八、請假與異動：乙方如無法出勤，應儘速於排定日前通知甲方。甲方如需取消或變更排班，應事先通知乙方。' || E'\n'
+    || '九、契約期間：本契約為短期性職務代理人契約，自本契約效力僅於第三項所約定之期間，期滿自動終止。' || E'\n'
+    || '十、本契約未約定事項，依勞動基準法及相關法令辦理。';
+end $function$
+;
+
+CREATE OR REPLACE FUNCTION public.payroll_contract_text_v3(p_app uuid)
+ RETURNS text
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+  select public.payroll_contract_text_for_v3(a.event_id, a.person_id, array(select x.shift_id from public.application_shifts x where x.application_id = a.id and x.status = 'accepted'))
+  from public.applications a where a.id = p_app
+$function$
+;
+revoke all on function public.payroll_contract_text_for_v3(uuid, uuid, uuid[]) from public, anon, authenticated;
+revoke all on function public.payroll_contract_text_v3(uuid) from public, anon, authenticated;
+
+-- 免收跨行手續費的銀行（後台 設定 › 匯款手續費 勾選），預設華南銀行
+insert into public.app_settings(key, value) values ('fee_free_banks', '008') on conflict (key) do nothing;
+
+CREATE OR REPLACE FUNCTION public.fee_free_banks()
+ RETURNS text[]
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+  select coalesce(array(select x from unnest(string_to_array(coalesce((select value from public.app_settings where key = 'fee_free_banks'), ''), ',')) x
+    where x ~ '^\d{3}$' order by x), '{}') $function$
+;
+revoke all on function public.fee_free_banks() from public, anon, authenticated;
+
+-- 跨行匯款手續費：轉帳到不在免收名單的銀行扣 15 元；現金不扣；還沒有銀行代碼的先不扣
+CREATE OR REPLACE FUNCTION public.transfer_fee(p_bank_code text, p_pay_method text)
+ RETURNS numeric
+ LANGUAGE sql
+ STABLE
+ SET search_path TO ''
+AS $function$
+  select (case when p_pay_method = 'transfer' and coalesce(p_bank_code, '') ~ '^\d{3}$' and not (p_bank_code = any(public.fee_free_banks())) then 15 else 0 end)::numeric $function$
+;
+revoke all on function public.transfer_fee(text, text) from public, anon, authenticated;
+
+-- 工讀生端顯示：手續費金額與免收銀行（公開資訊）
+CREATE OR REPLACE FUNCTION public.payroll_fee_info()
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+  select jsonb_build_object('fee', 15, 'free', to_jsonb(public.fee_free_banks())) $function$
+;
+revoke all on function public.payroll_fee_info() from public;
+grant execute on function public.payroll_fee_info() to anon, authenticated, service_role;
+
+-- 後台設定免收手續費的銀行；改了之後依出勤產生的薪資單草稿立即重算手續費（已發布的不動）
+CREATE OR REPLACE FUNCTION public.admin_fee_settings(p_token text, p_patch jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+declare v_actor text := public.admin_actor(p_token, 'settings'); v_codes text[]; v_old text[]; v uuid; v_n int := 0;
+begin
+  if v_actor is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
+  if p_patch is not null and jsonb_typeof(p_patch) <> 'object' then return jsonb_build_object('ok', false, 'error', 'bad_codes'); end if;
+  if p_patch is not null and p_patch ? 'free' then
+    if jsonb_typeof(p_patch->'free') <> 'array' or jsonb_array_length(p_patch->'free') > 60 then return jsonb_build_object('ok', false, 'error', 'bad_codes'); end if;
+    if exists (select 1 from jsonb_array_elements(p_patch->'free') x where jsonb_typeof(x) <> 'string' or x #>> '{}' !~ '^\d{3}$') then return jsonb_build_object('ok', false, 'error', 'bad_codes'); end if;
+    select coalesce(array_agg(distinct x #>> '{}' order by x #>> '{}'), '{}') into v_codes from jsonb_array_elements(p_patch->'free') x;
+    v_old := public.fee_free_banks();
+    insert into public.app_settings(key, value) values ('fee_free_banks', array_to_string(v_codes, ','))
+      on conflict (key) do update set value = excluded.value;
+    for v in select s.id from public.payslips s where s.status = 'draft' and s.generated order by s.id loop
+      perform public.payslip_sync_transfer_fee(v); v_n := v_n + 1;
+    end loop;
+    insert into public.audit_log(actor, action, table_name, detail) values (v_actor, 'fee_settings', 'app_settings', jsonb_build_object('free', v_codes, 'old', v_old));
+  end if;
+  return jsonb_build_object('ok', true, 'fee', 15, 'free', to_jsonb(public.fee_free_banks()), 'drafts_checked', v_n,
+    'drafts', (select count(*) from public.payslips s where s.status = 'draft' and s.generated));
+end $function$
+;
+revoke all on function public.admin_fee_settings(text, jsonb) from public;
+grant execute on function public.admin_fee_settings(text, jsonb) to anon, authenticated, service_role;

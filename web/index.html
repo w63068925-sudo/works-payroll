@@ -210,6 +210,11 @@ const BANKS = [['004', '臺灣銀行'], ['005', '土地銀行'], ['006', '合作
   ['016', '高雄銀行'], ['017', '兆豐銀行'], ['048', '王道銀行'], ['050', '臺灣企銀'], ['052', '渣打銀行'], ['053', '台中銀行'], ['054', '京城銀行'], ['081', '匯豐銀行'], ['102', '華泰銀行'],
   ['103', '新光銀行'], ['108', '陽信銀行'], ['118', '板信銀行'], ['147', '三信銀行'], ['700', '中華郵政'], ['803', '聯邦銀行'], ['805', '遠東銀行'], ['806', '元大銀行'], ['807', '永豐銀行'],
   ['808', '玉山銀行'], ['809', '凱基銀行'], ['810', '星展銀行'], ['812', '台新銀行'], ['816', '安泰銀行'], ['822', '中國信託'], ['823', '將來銀行'], ['824', '連線銀行'], ['826', '樂天銀行']];
+// 跨行匯款手續費：免扣的銀行由後台設定，建檔與「我的資料」顯示
+let feeInfo = null;
+async function loadFee() { try { const r = await rpc('payroll_fee_info', {}); feeInfo = r && Array.isArray(r.free) ? r : null; } catch (e) { feeInfo = null; } return feeInfo; }
+const feeHint = () => { if (!feeInfo) return '<p class="hint" style="margin-top:-4px">轉帳發薪時，部分銀行會從薪資扣跨行匯款手續費；免扣的銀行稍後在「我的資料」查看。</p>'; const names = feeInfo.free.map(c => (BANKS.find(([b]) => b === c) || [c, c])[1]);
+  return '<p class="hint" style="margin-top:-4px">轉帳發薪時，' + (names.length ? '匯到' + esc(names.join('、')) + '不扣手續費，其他銀行' : '') + '每次從薪資扣跨行匯款手續費 ' + esc(feeInfo.fee) + ' 元；領現金不扣。</p>'; };
 // 選銀行名稱自動帶代碼；自己輸入代碼時選單跟著對上
 document.addEventListener('change', ev => { if (ev.target.id === 'bk' && ev.target.value) { const bc = document.getElementById('bc'); if (bc) bc.value = ev.target.value; } });
 document.addEventListener('input', ev => { if (ev.target.id === 'bc') { const bk = document.getElementById('bk'); if (bk) bk.value = BANKS.some(([c]) => c === ev.target.value) ? ev.target.value : ''; } });
@@ -512,7 +517,7 @@ const profileFields = (p, withName, bankOpt) => `
   <label for="ph">手機</label><input id="ph" type="tel" inputmode="numeric" maxlength="10" value="${esc(p.phone || '')}" placeholder="0912345678" required>
   <label for="em">Email（${state.reqEmail === false ? '選填' : '必填，錄取通知會寄到這裡'}）</label><input id="em" type="email" ${state.reqEmail === false ? '' : 'required'} autocomplete="email" value="${esc(p.email || '')}">
   <label for="ad">戶籍地址（需與身分證相同，含鄰里）</label><input id="ad" type="text" value="${esc(p.address || '')}" required>
-  <h2>薪資匯款帳戶（須為本人帳戶）</h2>${bankOpt ? '<p class="hint" style="margin-top:-4px">只參加現金發薪的活動可以先不填；之後報名轉帳發薪的活動時再補。</p>' : ''}
+  <h2>薪資匯款帳戶（須為本人帳戶）</h2>${bankOpt ? '<p class="hint" style="margin-top:-4px">只參加現金發薪的活動可以先不填；之後報名轉帳發薪的活動時再補。</p>' : ''}${feeHint()}
   <label for="bk" style="margin-top:0">銀行</label><select id="bk"><option value="">選擇銀行（找不到就直接填下面的代碼）</option>${BANKS.map(([c, n]) => `<option value="${c}" ${c === p.bank_code ? 'selected' : ''}>${c} ${n}</option>`).join('')}</select>
   <label for="bc">銀行代碼（3 碼）</label><input id="bc" type="text" inputmode="numeric" maxlength="3" value="${esc(p.bank_code || '')}" placeholder="選了銀行會自動帶入，例如 822" ${bankOpt ? '' : 'required'}>
   <label for="bb">分行名稱</label><input id="bb" type="text" value="${esc(p.bank_branch || '')}" placeholder="例如 中和分行">
@@ -530,6 +535,7 @@ async function viewRegister() {
   if (!info.ok) { saveJoin(null); return viewLogin(PERR.bad_join); }
   // 現金發薪的活動：匯款帳戶與存摺封面可以先不給
   const cash = info.pay_method === 'cash'; state.joinPay = su ? null : info.pay_method;
+  await loadFee();
   app.innerHTML = brand + `
     <p class="sub">${esc(info.event)}</p>
     <h1>填寫基本資料</h1>
@@ -707,6 +713,7 @@ async function viewProfile(message, focusLine, gate) {
   try { r = await rpc('payroll_profile', { p_token: state.token }); } catch (err) { app.innerHTML = brand + '<div class="msg err">' + esc(err.message) + '</div><button class="btn ghost" onclick="viewList()">返回</button>'; return; }
   if (!r.ok) { saveToken(null); return viewLogin('登入已逾時，請重新登入。'); }
   const p = r.profile;
+  await loadFee();
   state.reqEmail = p.require_email !== false;
   const lineGate = p.require_line && !p.linked;
   state.onLinked = lineGate ? () => viewProfile('LINE 已綁定，可以繼續補資料。') : null; state.lineTo = 'profile';

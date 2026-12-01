@@ -273,7 +273,7 @@ function viewAuth(mode, message) {
 const NAV = [['today', '今日現場'], ['events', '活動'], ['import', 'AI 匯入'], ['calendar', '班表'], ['people', '人員'], ['roster', '加保名冊'], ['payouts', '薪資發放'], ['settings', '設定']];
 // 人員權限：選單與畫面依角色顯示（伺服器另外逐項檢查，這裡只是不顯示用不到的功能）
 const PERM_OF = { today: 'today', events: 'events', import: 'import', calendar: 'calendar', people: 'people', doc: 'people', roster: 'roster', payouts: 'payouts', settings: 'settings' };
-const PERM_NAME = { today: '今日現場（看打卡名單、出示簽到 QR 碼）', events: '活動（招募、班次、出勤）', event_pay: '活動的核對、發布、發薪（看得到薪資金額）', calendar: '班表', people: '人員（個資、證件、下載人員資料）', import: 'AI 匯入', roster: '加保名冊', payouts: '薪資發放', settings: '設定（公司資料、報名方式、LINE、假日、最低工資）' };
+const PERM_NAME = { today: '今日現場（看打卡名單、出示簽到 QR 碼）', events: '活動（招募、班次、出勤）', event_pay: '活動的核對、發布、發薪（看得到薪資金額）', calendar: '班表', people: '人員（個資、證件、下載人員資料）', import: 'AI 匯入', roster: '加保名冊', payouts: '薪資發放', settings: '設定（公司資料、報名方式、LINE、假日、最低工資、匯款手續費）' };
 const can = p => { const pp = (S.ov && S.ov.perms) || []; return pp.includes('admin') || pp.includes(p) || (p === 'today' && pp.includes('events')); };
 // 今天在活動期間內；或昨天／今天的班次下班後 6 小時內（shift_window，含跨夜班，由後端依班次判斷）
 function activeEvents() { const t = today(); return (S.ov ? S.ov.events : []).filter(e => e.start_date && ((e.start_date <= t && (e.end_date || e.start_date) >= t) || e.shift_window)); }
@@ -472,8 +472,13 @@ async function viewEvent(id, step) {
 }
 async function refreshEvent(e, step) { await loadOverview(); S.cache.stale = true; return viewEvent(e.id, step || location.hash.split('/')[3]); }
 
+// 銀行代碼表（與工讀生端相同），設定 › 匯款手續費 用
+const BANKS = [['004', '臺灣銀行'], ['005', '土地銀行'], ['006', '合作金庫'], ['007', '第一銀行'], ['008', '華南銀行'], ['009', '彰化銀行'], ['011', '上海商銀'], ['012', '台北富邦'], ['013', '國泰世華'],
+  ['016', '高雄銀行'], ['017', '兆豐銀行'], ['048', '王道銀行'], ['050', '臺灣企銀'], ['052', '渣打銀行'], ['053', '台中銀行'], ['054', '京城銀行'], ['081', '匯豐銀行'], ['102', '華泰銀行'],
+  ['103', '新光銀行'], ['108', '陽信銀行'], ['118', '板信銀行'], ['147', '三信銀行'], ['700', '中華郵政'], ['803', '聯邦銀行'], ['805', '遠東銀行'], ['806', '元大銀行'], ['807', '永豐銀行'],
+  ['808', '玉山銀行'], ['809', '凱基銀行'], ['810', '星展銀行'], ['812', '台新銀行'], ['816', '安泰銀行'], ['822', '中國信託'], ['823', '將來銀行'], ['824', '連線銀行'], ['826', '樂天銀行']];
 // 活動的薪資發放方式：轉帳要求匯款帳戶與存摺封面；現金不需要（需活動薪資權限才顯示）
-const PAYM_HTML = (id, v) => `<div><label for="${id}">薪資發放方式</label><select id="${id}"><option value="transfer" ${v !== 'cash' ? 'selected' : ''}>轉帳（工讀生要填匯款帳戶、上傳存摺封面；非華南銀行扣跨行手續費 15 元）</option><option value="cash" ${v === 'cash' ? 'selected' : ''}>現金（不需要匯款帳戶與存摺）</option></select></div>`;
+const PAYM_HTML = (id, v) => `<div><label for="${id}">薪資發放方式</label><select id="${id}"><option value="transfer" ${v !== 'cash' ? 'selected' : ''}>轉帳（工讀生要填匯款帳戶、上傳存摺封面；不在免手續費名單的銀行扣跨行手續費 15 元，名單在 設定 › 匯款手續費）</option><option value="cash" ${v === 'cash' ? 'selected' : ''}>現金（不需要匯款帳戶與存摺）</option></select></div>`;
 // 編輯活動基本資料：名稱、日期、地點、說明（時薪、發薪日等在各步驟裡設定）
 async function toggleEditEvent(e, step) {
   const box = $('joinbox');
@@ -1941,7 +1946,7 @@ function viewPayouts() {
 async function viewSettings(tab) {
   tab = tab || S.filter.settings || 'company';
   S.filter.settings = tab;
-  const TABS = [['company', '公司資料'], ['recruit', '報名方式'], ['line', 'LINE 通知'], ['mail', 'Email 通知'], ['holidays', '國定假日'], ['wages', '最低工資'], ['devlog', '開發歷程'], ['admins', '人員權限']]
+  const TABS = [['company', '公司資料'], ['recruit', '報名方式'], ['line', 'LINE 通知'], ['mail', 'Email 通知'], ['holidays', '國定假日'], ['wages', '最低工資'], ['fees', '匯款手續費'], ['devlog', '開發歷程'], ['admins', '人員權限']]
     .filter(([k]) => k === 'admins' ? can('admin') : can('settings'));
   if (!TABS.some(([k]) => k === tab)) { tab = TABS.length ? TABS[0][0] : 'company'; S.filter.settings = tab; }
   let body = '';
@@ -2006,6 +2011,20 @@ async function viewSettings(tab) {
       <form id="wf" class="card pad"><b>新增或修改</b><p class="sub" style="margin:4px 0 0">依勞動部公告填寫。算薪時會用工作日當天適用的金額檢查時薪。</p>
       <label for="wd">生效日</label><input id="wd" type="date" required><label for="wh">每小時最低工資</label><input id="wh" type="text" inputmode="decimal" required>
       <label for="wm">每月最低工資</label><input id="wm" type="text" inputmode="numeric" required><div id="dm" style="margin-top:12px"></div><button class="btn block">儲存</button></form></div>`;
+  } else if (tab === 'fees') {
+    // 免收跨行手續費的銀行：勾選的不扣，沒勾選的轉帳每次扣 15 元
+    const r = await rpc('admin_fee_settings', { p_patch: null });
+    const free = new Set(r.free || []);
+    const extra = (r.free || []).filter(c => !BANKS.some(([b]) => b === c));
+    body = `<form id="fef" class="card pad" style="max-width:760px">
+      <p class="sub" style="margin:0">轉帳發薪時，匯到<b>勾選的銀行不扣手續費</b>；沒勾選的銀行，每次從實發扣跨行匯款手續費 ${money(r.fee)} 元。領現金的不扣。</p>
+      <ul class="sub" style="margin:6px 0 0;padding-left:18px;line-height:1.8">
+        <li>儲存後，依出勤產生、還是草稿的薪資單（目前 ${esc(r.drafts)} 張）會立刻重算手續費；已發布的薪資單不變。</li>
+        <li>舊表或人工匯入的薪資單，金額以原表為準，不受影響。</li>
+        <li>工讀生在「我的資料」的匯款帳戶欄看得到哪些銀行免扣；勞動契約寫的是「系統所列免收手續費之銀行」，改勾選不會讓已確認的契約失效。</li></ul>
+      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:6px 12px;margin-top:12px">${BANKS.concat(extra.map(c => [c, ''])).map(([c, n]) => `<label style="display:flex;gap:6px;align-items:center;margin:0;font-weight:normal;color:var(--ink)"><input type="checkbox" data-fb="${esc(c)}" ${free.has(c) ? 'checked' : ''}> ${esc(c)} ${esc(n)}</label>`).join('')}</div>
+      <div class="row" style="align-items:center;margin-top:12px"><span class="sub">清單裡沒有的銀行：</span><input id="fecode" type="text" inputmode="numeric" maxlength="3" placeholder="3 碼代碼" style="width:110px"><button type="button" class="btn ghost sm" id="feadd">加入</button></div>
+      <div id="fem" style="margin-top:12px"></div><button class="btn">儲存</button></form>`;
   } else if (tab === 'devlog') {
     // 開發歷程：web/devlog.json（每次開發完成加在最上面，白話說明）
     let log = [];
@@ -2152,6 +2171,18 @@ async function viewSettings(tab) {
     f('hf').onsubmit = async ev => { ev.preventDefault(); const r = await rpc('admin_holidays', { p_set: { day: $('hd').value, name: $('hn').value.trim() } }); if (r.ok === false) { $('dm').innerHTML = '<div class="msg err">日期或名稱有誤。</div>'; return; } flash('ok', '已新增。'); viewSettings('holidays'); };
     on('[data-del]', 'click', async (ev, b) => { await rpc('admin_holidays', { p_set: { day: b.dataset.del, name: '' } }); flash('ok', '已刪除 ' + d(b.dataset.del) + '。'); viewSettings('holidays'); });
   }
+  if (f('feadd')) f('feadd').onclick = () => {
+    const c = $('fecode').value.trim();
+    if (!/^\d{3}$/.test(c)) { $('fem').innerHTML = '<div class="msg err">銀行代碼要是 3 個數字。</div>'; return; }
+    const box = document.querySelector('[data-fb="' + c + '"]');
+    if (box) box.checked = true;
+    else { const l = document.createElement('label'); l.style.cssText = 'display:flex;gap:6px;align-items:center;margin:0;font-weight:normal;color:var(--ink)';
+      const i = document.createElement('input'); i.type = 'checkbox'; i.dataset.fb = c; i.checked = true; l.append(i, ' ' + c); document.querySelector('[data-fb]').closest('div').append(l); }
+    $('fecode').value = ''; $('fem').innerHTML = '<div class="msg ok">已勾選 ' + esc(c) + '，按「儲存」才會生效。</div>'; };
+  if (f('fef')) f('fef').onsubmit = async ev => { ev.preventDefault();
+    const r = await rpc('admin_fee_settings', { p_patch: { free: [...document.querySelectorAll('[data-fb]')].filter(c => c.checked).map(c => c.dataset.fb) } });
+    if (!r.ok) { $('fem').innerHTML = '<div class="msg err">儲存失敗，請重新整理後再試。</div>'; return; }
+    flash('ok', '已儲存。' + (r.drafts_checked ? r.drafts_checked + ' 張薪資單草稿已重新檢查手續費。' : '')); viewSettings('fees'); };
   if (f('mnf')) f('mnf').onsubmit = async ev => { ev.preventDefault();
     const r = await rpc('admin_mail_notify', { p_patch: { enabled: $('mnon').checked, kinds: [...document.querySelectorAll('[data-mk]')].filter(c => c.checked).map(c => c.dataset.mk) } });
     if (!r.ok) { $('mnm').innerHTML = '<div class="msg err">儲存失敗。</div>'; return; }
