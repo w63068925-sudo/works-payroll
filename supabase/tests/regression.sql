@@ -1269,6 +1269,26 @@ begin
     if coalesce(position('華南' in public.payroll_contract_text_for(e57, p57, array(select id from public.shifts where event_id = e57))), 1) > 0 then fails := fails || ' [57k contract no bank name]'; end if;
   end;
 
+  -- 59. 薪資單發布後才核准加班：標示金額已不同；改回草稿重算後消失、金額含加班；人工薪資單不標示
+  declare p59 uuid; e59 uuid; a59 uuid; s59 uuid; d59 date := v_today + 60; st59 boolean;
+  begin
+    insert into public.people(national_id, name, profile_source, bank_code, bank_account) values ('Z999990159', '測試五九', 'test', '008', '123456789159') returning id into p59;
+    insert into public.events(employer_id, name, start_date, end_date, default_hourly_rate, recruiting) values (emp, '回歸59', d59, d59, 200, false) returning id into e59;
+    insert into public.attendance(person_id, event_id, work_date, clock_in, clock_out, sched_in, sched_out, break_minutes, out_notice, source) values (p59, e59, d59,
+      (d59 + time '09:00') at time zone 'Asia/Taipei', (d59 + time '16:30') at time zone 'Asia/Taipei', (d59 + time '09:00') at time zone 'Asia/Taipei', (d59 + time '16:00') at time zone 'Asia/Taipei', 30, 'overtime', 'qr') returning id into a59;
+    s59 := (public.payslip_regenerate(e59, p59)->>'id')::uuid;
+    update public.payslips set status = 'published' where id = s59;
+    if (public.admin_event(atok, e59)#>>'{payslips,0,stale}')::boolean is not false then fails := fails || ' [59a not stale]'; end if;
+    perform public.admin_approve_attendance(atok, a59, 'overtime', true);
+    if (public.admin_event(atok, e59)#>>'{payslips,0,stale}')::boolean is not true then fails := fails || ' [59b stale after approve]'; end if;
+    update public.payslips set status = 'draft' where id = s59;
+    s59 := (public.payslip_regenerate(e59, p59)->>'id')::uuid;
+    update public.payslips set status = 'published' where id = s59;
+    if (select gross from public.payslips where id = s59) <> 1500 or (public.admin_event(atok, e59)#>>'{payslips,0,stale}')::boolean is not false then fails := fails || ' [59c recomputed]'; end if;
+    update public.payslips set generated = false, gross = 1 where id = s59;
+    if (public.admin_event(atok, e59)#>>'{payslips,0,stale}')::boolean is not false then fails := fails || ' [59d imported not flagged]'; end if;
+  end;
+
   -- 58. 崗位（建在班次上）：批量新增（多名稱×多班次、重複略過）、排人（只限錄取、時段在班次內、同人不重疊、人數上限、整筆不存）、負責人只能選該班次錄取的人、
   --     集合資訊在活動設定、班次改時間崗位跟著改、發送（只通知有變動、LINE／Email／自行聯絡、移出也通知、再發只更新同一則）、修改刪除、提醒／匯出／工讀生端、權限
   declare e58 uuid; d1 date := v_today + 1; d2 date := v_today + 2; pa58 uuid; pb58 uuid; pc58 uuid; s1 uuid; s2 uuid; s3 uuid; ap uuid;
@@ -1338,7 +1358,7 @@ begin
     if exists (select 1 from public.notifications where event_id = e58 and kind = 'post') then fails := fails || ' [58k dry sends nothing]'; end if;
     perform public.admin_posts_send(atok, e58, false);
     select body into t58 from public.notifications where event_id = e58 and person_id = pa58 and kind = 'post' and channel = 'line' and status = 'pending';
-    if t58 is null or position('入口' in t58) = 0 or position('集合：09:40 正門' in t58) = 0 or position('負責人：測試五八乙' in t58) = 0 or position(to_char(d2, 'MM/DD') in t58) = 0 then fails := fails || ' [58l line body]'; end if;
+    if t58 is null or position('入口' in t58) = 0 or position('集合' in t58) > 0 or position('負責人：測試五八乙' in t58) = 0 or position(to_char(d2, 'MM/DD') in t58) = 0 then fails := fails || ' [58l line body]'; end if;
     if (public.admin_posts_send(atok, e58, true)->>'people')::int <> 0 or jsonb_array_length(public.admin_posts(atok, e58)->'changes') <> 0 then fails := fails || ' [58m nothing left]'; end if;
     -- 移出也通知；再發只更新同一則
     perform public.admin_post_assign(atok, ent2, array[]::uuid[]);
@@ -1409,5 +1429,5 @@ begin
     end;
   end;
 
-  if fails = '' then raise exception 'PASS 全部 58 組測試通過'; else raise exception 'FAIL%', fails; end if;
+  if fails = '' then raise exception 'PASS 全部 59 組測試通過'; else raise exception 'FAIL%', fails; end if;
 end $$;

@@ -312,6 +312,7 @@ begin
         'gross', s.gross, 'allowances', s.allowances, 'deductions', s.deductions, 'net', s.net, 'status', s.status,
         'pay_bank_code', s.pay_bank_code, 'pay_bank_branch', s.pay_bank_branch, 'pay_account_name', s.pay_account_name, 'pay_account', s.pay_account,
         'pay_method', s.pay_method, 'cash_paid_at', s.cash_paid_at, 'cash_paid_by', s.cash_paid_by,
+        'stale', s.generated and s.status = 'published' and s.relation = 'employment' and coalesce((select (c->>'ok')::boolean and (c->>'gross')::numeric is distinct from s.gross from public.payroll_compute(s.event_id, s.person_id) c), false),
         'missing', public.person_incomplete_text(p.id), 'phone', p.phone, 'has_line', p.line_user_id is not null, 'has_password', p.password_hash is not null,
         'issues', coalesce((select jsonb_agg(jsonb_build_object('id', i.id, 'severity', i.severity, 'code', i.code, 'detail', i.detail, 'resolved', i.resolved) order by i.id)
             from public.data_issues i where i.payslip_id = s.id or (i.payslip_id is null and i.person_id = s.person_id and (i.event_id is null or i.event_id = s.event_id))), '[]'::jsonb)
@@ -5052,7 +5053,6 @@ AS $function$
       || coalesce(E'\n　負責人：' || regexp_replace(coalesce(lp.name, p.leader), '[[:cntrl:]]', ' ', 'g'), '')
       || coalesce(E'\n　備註：' || regexp_replace(p.note, '[[:cntrl:]]', ' ', 'g'), ''),
     E'\n' order by p.start_time, p.name)
-    || coalesce(E'\n集合：' || nullif(concat_ws(' ', to_char(max(e.meet_time), 'HH24:MI'), regexp_replace(max(e.meet_place), '[[:cntrl:]]', ' ', 'g')), ''), '')
   from public.event_posts p join public.post_assignments pa on pa.post_id = p.id join public.events e on e.id = p.event_id
     left join public.people lp on lp.id = p.leader_person_id
   where p.event_id = p_event and pa.person_id = p_person and p.work_date = p_date $function$
