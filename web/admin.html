@@ -317,6 +317,11 @@ function confirmNotify(title, lines) {
 const confirmedCount = filter => ((S.cache.rc && S.cache.rc.applicants) || []).filter(a => a.contract_accepted_at && (!filter || filter(a))).length;
 const contractNotify = (n, what) => !n ? Promise.resolve(true) : confirmNotify('已確認契約的 ' + n + ' 人要重新確認，確定儲存並通知？',
   [what + '會寫進勞動契約；儲存後這些人的契約要重新確認，系統會用 LINE 通知他們（沒綁 LINE、有 Email 的依 Email 通知設定改寄信）。']);
+// 取消已錄取的班次：還有其他錄取班次、契約已確認的人會收到重新確認契約的通知
+const cancelNotify = async (ids, shifts) => { const rc = await rpc('admin_recruit', { p_event: S.cache.id }); if (!rc || !rc.ok || !Array.isArray(rc.applicants)) { alert('讀不到最新的報名資料，這次沒有更動，請再試一次。'); return false; }
+  S.cache.rc = rc; // 用最新資料算，避免頁面開太久漏問
+  const n = confirmedCount(a => ids.includes(a.app_id) && shifts.some(s => a.shifts[s] === 'accepted') && Object.keys(a.shifts).some(s => a.shifts[s] === 'accepted' && !shifts.includes(s)));
+  return !n || confirmNotify('確定取消班次，並通知 ' + n + ' 人重新確認契約？', ['這些人還有其他錄取的班次，班次變了，勞動契約要重新確認。', '有綁 LINE 的人約 2 分鐘後會收到 LINE；沒綁 LINE、有 Email 的依 Email 通知設定改寄信。']); };
 function addDays(s, n) { const x = new Date(s + 'T00:00:00Z'); x.setUTCDate(x.getUTCDate() + n); return x.toISOString().slice(0, 10); }
 function shell(section, html) {
   document.body.classList.remove('indetail');
@@ -659,6 +664,7 @@ const recruitApps = {
       flash(!r.ok ? 'error' : fl || cl || (r.plan || []).length ? 'warn' : 'ok', !r.ok ? '更新失敗。' : '已更新 ' + r.updated + ' ' + (word || '人') + '。' + (fl ? '名額已滿，' + fl + ' 人未' + (S.cache.rc.mode === 'pool' ? '排入' : '錄取') + '。' : '') + (cl ? cl + ' 人已排同時段的其他班次，未重複排入。' : '') + ((r.plan || []).length ? (r.plan || []).length + ' 人是方案報名，要整組錄取，請點上方的方案處理。' : '')); };
     on('[data-dec]', 'click', async (ev, b) => {
       if (b.dataset.dec === 'accepted' && !await confirmNotify('確定錄取 ' + S.sel.size + ' 人並通知？', ['錄取後會通知本人上班時間，並請他確認勞動契約。', '有綁 LINE 的人約 2 分鐘後會收到 LINE；沒綁 LINE、有 Email 的依 Email 通知設定改寄信。'])) return;
+      if (b.dataset.dec !== 'accepted' && !await cancelNotify([...S.sel], [S.filter.rshift])) return;
       const r = await rpc('admin_decide', { p_items: [...S.sel].map(app => ({ app, shift: S.filter.rshift })), p_status: b.dataset.dec });
       report(r); S.sel = new Set(); refreshEvent(e, 'staff');
     });
@@ -669,6 +675,7 @@ const recruitApps = {
     });
     on('[data-asg]', 'click', async (ev, b) => {
       if (b.dataset.asg === '1' && !await confirmNotify('確定排入 ' + S.sel.size + ' 人並通知？', ['排入就是錄取，會通知本人上班時間，並請他確認勞動契約。', '有綁 LINE 的人約 2 分鐘後會收到 LINE；沒綁 LINE、有 Email 的依 Email 通知設定改寄信。'])) return;
+      if (b.dataset.asg !== '1' && !await cancelNotify([...S.sel], [S.filter.rshift])) return;
       const r = await rpc('admin_assign', { p_shift: S.filter.rshift, p_apps: [...S.sel], p_add: b.dataset.asg === '1' });
       report(r, '筆'); S.sel = new Set(); refreshEvent(e, 'staff');
     });
@@ -1254,6 +1261,7 @@ async function openDetail(kind, key, e, keepScroll) {
     if ($('photo')) $('photo').onclick = () => viewDoc(a.person_id, 'photo');
     const decide = async (items, st) => {
       if (st === 'accepted' && !await confirmNotify('確定錄取 ' + a.name + ' 並通知？', ['錄取後會通知本人上班時間，並請他確認勞動契約。', '有綁 LINE 的人約 2 分鐘後會收到 LINE；沒綁 LINE、有 Email 的依 Email 通知設定改寄信。'])) return;
+      if (st !== 'accepted' && !await cancelNotify([key], items.map(i => i.shift))) return;
       const r = await rpc('admin_decide', { p_items: items, p_status: st });
       const parts = []; if ((r.full || []).length) parts.push('名額已滿：' + r.full.join('、'));
       if ((r.clash || []).length) parts.push(r.clash.join('、') + ' 未錄取：他在同一時段已經錄取了其他班次（可能是另一場活動），同一個人不能同時上兩班。請先到那一班取消錄取');
@@ -1345,8 +1353,10 @@ async function openDetail(kind, key, e, keepScroll) {
     if ($('usein')) $('usein').onclick = () => { $('ain').value = hm(r.sched_in); };
     if ($('useout')) $('useout').onclick = () => { $('aout').value = hm(r.sched_out); };
     $('save').onclick = async () => {
-      // 日期用這筆出勤的日期（上班已有日期就用那天），下班不晚於上班就算隔天
-      const day = (r.clock_in ? String(r.clock_in).slice(0, 10) : r.work_date), tin = $('ain').value, tout = $('aout').value;
+      // 日期：有表定時間就取離表定上班最近的那天（凌晨 3 點前的班可能前一晚先到，跨夜班可能過了半夜才到）；沒有表定用原本上班那天。下班不晚於上班就算隔天
+      const tin = $('ain').value, tout = $('aout').value, gap = x => Math.abs(new Date(x + 'T' + tin + ':00Z') - new Date(r.sched_in + ':00Z'));
+      const day = tin && r.clock_in && tin === String(r.clock_in).slice(11, 16) ? String(r.clock_in).slice(0, 10)
+        : tin && r.sched_in ? [0].concat(String(r.sched_in).slice(11, 13) < '03' ? [-1] : [], String(r.sched_out || '').slice(0, 10) > String(r.sched_in).slice(0, 10) ? [1] : []).map(n => addDays(String(r.sched_in).slice(0, 10), n)).reduce((a, x) => gap(x) < gap(a) ? x : a) : r.clock_in ? String(r.clock_in).slice(0, 10) : r.work_date;
       if (!tin && tout) { $('dm').innerHTML = '<div class="msg err">請先填上班時間。</div>'; return; }
       const next = d0 => { const x = new Date(d0 + 'T00:00:00Z'); x.setUTCDate(x.getUTCDate() + 1); return x.toISOString().slice(0, 10); };
       const outDay = tout && tin && tout <= tin ? next(day) : day;

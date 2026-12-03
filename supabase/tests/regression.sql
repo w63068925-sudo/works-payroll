@@ -245,15 +245,15 @@ begin
   if (select public.att_minutes(a) from public.attendance a where id = att) <> 270 then fails := fails || ' [19g revoke overtime]'; end if;
   if public.admin_approve_attendance('bad-token', att, 'early', true)->>'error' is distinct from 'session' then fails := fails || ' [19h approve without session]'; end if;
   -- 19i. 跨夜班凌晨才到：昨天開始、還沒下班的班次要找得到（算昨天的班、提示遲到），不能回「沒有排班」
-  --      用「昨天 現在+2 小時 開始、今天 現在+1 小時 結束」的班（跨夜、進行中）；現在 22:00–23:00 之間建不出這種班，略過
-  if (now() at time zone 'Asia/Taipei')::time not between '21:55' and '23:05' then
+  --      昨天 23:00 開始、今天 現在+1 小時 結束；22:00 以後改用 昨天 23:59 到今天 23:58；23:55 以後建不出這種班，略過
+  if (now() at time zone 'Asia/Taipei')::time < '23:55' then
     declare e19 uuid; s19 uuid; ap19 uuid; p19 uuid; t19 text := encode(extensions.gen_random_bytes(16), 'hex');
     begin
       insert into public.people(national_id, name, profile_source) values ('Z999990019', '測試十九', 'test') returning id into p19;
       insert into public.sessions(token_hash, person_id, expires_at) values (encode(extensions.digest(t19, 'sha256'), 'hex'), p19, now() + interval '1 hour');
       insert into public.events(employer_id, name, start_date, end_date) values (emp, '跨夜測試', v_today - 1, v_today - 1) returning id into e19;
       insert into public.shifts(event_id, work_date, start_time, end_time, headcount) values
-        (e19, v_today - 1, ((now() at time zone 'Asia/Taipei') + interval '2 hours')::time(0), ((now() at time zone 'Asia/Taipei') + interval '1 hour')::time(0), 1) returning id into s19;
+        (e19, v_today - 1, case when (now() at time zone 'Asia/Taipei')::time < '21:55' then '23:00'::time else '23:59' end, case when (now() at time zone 'Asia/Taipei')::time < '21:55' then ((now() at time zone 'Asia/Taipei') + interval '1 hour')::time(0) else '23:58' end, 1) returning id into s19;
       insert into public.applications(event_id, person_id, status) values (e19, p19, 'active') returning id into ap19;
       insert into public.application_shifts(application_id, shift_id, status) values (ap19, s19, 'accepted');
       insert into public.checkin_tickets(ticket_hash, event_id, expires_at) values (encode(extensions.digest('regress-ticket-19', 'sha256'), 'hex'), e19, now() + interval '10 minutes');
@@ -261,6 +261,60 @@ begin
       if r->>'error' is distinct from 'need_ack' or r->'notice'->>'kind' is distinct from 'late' then fails := fails || ' [19i overnight after midnight: ' || r::text || ']'; end if;
       r := public.payroll_clock(t19, 'regress-ticket-19', 'in', true);
       if (select work_date from public.attendance where person_id = p19 and event_id = e19) is distinct from v_today - 1 then fails := fails || ' [19j overnight work_date]'; end if;
+    end;
+  end if;
+
+  -- 19k–19s. 半夜前提早到隔天的班：22:05 以後才建得出來（隔天 00:01 開始），其他時間略過
+  --          活動只有隔天：還沒到活動日也要能提早簽到；今天的班已簽退不擋；今天的班還沒結束、2 小時外、還沒簽退都不算隔天的班
+  if (now() at time zone 'Asia/Taipei')::time between '22:05' and '23:57' then
+    declare e2 uuid; sn uuid; st uuid; ap2 uuid; pn uuid; tn text := encode(extensions.gen_random_bytes(16), 'hex');
+    begin
+      insert into public.people(national_id, name, profile_source) values ('Z999990029', '測試半夜', 'test') returning id into pn;
+      insert into public.sessions(token_hash, person_id, expires_at) values (encode(extensions.digest(tn, 'sha256'), 'hex'), pn, now() + interval '1 hour');
+      insert into public.events(employer_id, name, start_date, end_date) values (emp, '半夜測試', v_today + 1, v_today + 1) returning id into e2;
+      insert into public.shifts(event_id, work_date, start_time, end_time, headcount) values (e2, v_today + 1, '00:01', '04:00', 1) returning id into sn;
+      insert into public.applications(event_id, person_id, status) values (e2, pn, 'active') returning id into ap2;
+      insert into public.application_shifts(application_id, shift_id, status) values (ap2, sn, 'accepted');
+      insert into public.checkin_tickets(ticket_hash, event_id, expires_at) values (encode(extensions.digest('regress-ticket-29', 'sha256'), 'hex'), e2, now() + interval '10 minutes');
+      if public.payroll_clock(tn, 'regress-ticket-29', 'status')->>'block' is not null then fails := fails || ' [19k midnight status blocked]'; end if;
+      if public.payroll_clock(tn, 'regress-ticket-29', 'out')->>'error' is distinct from 'not_event_day' then fails := fails || ' [19l out without in]'; end if;
+      update public.shifts set start_time = '02:30' where id = sn;
+      if public.payroll_clock(tn, 'regress-ticket-29', 'in', true)->>'error' is distinct from 'not_event_day' then fails := fails || ' [19m more than 2 hours]'; end if;
+      update public.events set start_date = v_today where id = e2;
+      if public.payroll_clock(tn, 'regress-ticket-29', 'in', true)->>'error' is distinct from 'not_scheduled' then fails := fails || ' [19m2 more than 2 hours, event today]'; end if;
+      update public.events set start_date = v_today + 1 where id = e2;
+      update public.shifts set start_time = '00:01' where id = sn;
+      -- 活動隔天才開始：前一晚簽到後，過半夜前也能簽退（先問是不是重複掃碼）
+      if (public.payroll_clock(tn, 'regress-ticket-29', 'in', true)->>'ok')::boolean is not true then fails := fails || ' [19u in before event day]'; end if;
+      if public.payroll_clock(tn, 'regress-ticket-29', 'in', true)->>'error' is distinct from 'already_in' then fails := fails || ' [19w double in before event day]'; end if;
+      r := public.payroll_clock(tn, 'regress-ticket-29', 'status');
+      if r->>'state' is distinct from 'in' or r->>'block' is not null or r->>'sched_in' is distinct from '00:01' then fails := fails || ' [19x status before event day: ' || r::text || ']'; end if;
+      r := public.payroll_clock(tn, 'regress-ticket-29', 'out');
+      if r->'notice'->>'kind' is distinct from 'quick_out' then fails := fails || ' [19v out before event day: ' || r::text || ']'; end if;
+      delete from public.attendance where person_id = pn;
+      -- 今天的班：還沒結束時照今天的班
+      update public.events set start_date = v_today where id = e2;
+      insert into public.shifts(event_id, work_date, start_time, end_time, headcount) values (e2, v_today, '09:00', '23:59', 1) returning id into st;
+      insert into public.application_shifts(application_id, shift_id, status) values (ap2, st, 'accepted');
+      r := public.payroll_clock(tn, 'regress-ticket-29', 'in');
+      if r->'notice'->>'kind' is distinct from 'late' then fails := fails || ' [19n today shift first: ' || r::text || ']'; end if;
+      -- 今天的班已下班：還沒簽退先處理今天的，簽退後才輪到隔天
+      update public.shifts set end_time = '22:00' where id = st;
+      insert into public.attendance(person_id, event_id, work_date, clock_in, source) values (pn, e2, v_today, now() - interval '2 hours', 'qr');
+      if public.payroll_clock(tn, 'regress-ticket-29', 'in', true)->>'error' is distinct from 'already_in' then fails := fails || ' [19o open row]'; end if;
+      update public.attendance set clock_out = now() - interval '1 minute' where person_id = pn;
+      r := public.payroll_clock(tn, 'regress-ticket-29', 'status');
+      if r->>'state' is distinct from 'none' or r->>'block' is not null or r->>'sched_in' is distinct from '00:01' then fails := fails || ' [19p done today hides next: ' || r::text || ']'; end if;
+      r := public.payroll_clock(tn, 'regress-ticket-29', 'in');
+      if r->'notice'->>'kind' is distinct from 'early' then fails := fails || ' [19q midnight early: ' || r::text || ']'; end if;
+      r := public.payroll_clock(tn, 'regress-ticket-29', 'in', true);
+      if r->>'state' is distinct from 'in' or not exists (select 1 from public.attendance where person_id = pn and work_date = v_today + 1 and in_notice = 'early' and sched_in = ((v_today + 1) + '00:01'::time) at time zone 'Asia/Taipei') then fails := fails || ' [19r midnight clock in]'; end if;
+      if public.payroll_clock(tn, 'regress-ticket-29', 'in', true)->>'error' is distinct from 'already_in' then fails := fails || ' [19s double in]'; end if;
+      update public.attendance set clock_out = now() where person_id = pn and clock_out is null;
+      -- 隔天那筆已簽退：拿掉今天的班和出勤，也不能再簽一次隔天的班
+      delete from public.attendance where person_id = pn and work_date = v_today;
+      update public.application_shifts set status = 'rejected' where application_id = ap2 and shift_id = st;
+      if public.payroll_clock(tn, 'regress-ticket-29', 'in', true)->>'error' is distinct from 'already_done' then fails := fails || ' [19t in twice for tomorrow]'; end if;
     end;
   end if;
 

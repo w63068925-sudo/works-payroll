@@ -1807,7 +1807,8 @@ CREATE OR REPLACE FUNCTION public.payroll_clock(p_token text, p_ticket text, p_a
  SET search_path TO ''
 AS $function$
 declare v_pid uuid := public.payroll_session_person(p_token); e public.events; v_open public.attendance; v_today date := (now() at time zone 'Asia/Taipei')::date; v_mins int;
-  v_s_in timestamptz; v_s_out timestamptz; v_kind text; v_n int; v_text text; v_now timestamptz := now(); v_pay_in timestamptz; v_pay_out timestamptz;
+  v_s_in timestamptz; v_s_out timestamptz; v_kind text; v_n int; v_text text; v_now timestamptz := now(); v_pay_in timestamptz; v_pay_out timestamptz; v_n_in timestamptz; v_n_out timestamptz;
+  v_next jsonb := '{}'; -- 隔天凌晨的班：蓋掉「今天已完成」，讓畫面可以簽到
 begin
   if v_pid is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
   select ev.* into e from public.checkin_tickets t join public.events ev on ev.id = t.event_id
@@ -1818,13 +1819,26 @@ begin
   if exists (select 1 from public.today_schedule(v_pid, e.id, v_today - 1) y where y.s_in <= v_now and y.s_out > v_now) then
     v_today := v_today - 1;
     select s_in, s_out into v_s_in, v_s_out from public.today_schedule(v_pid, e.id, v_today);
+  -- 已經提早簽了隔天的班：過半夜前再掃碼（看狀態、重複簽到、簽退）都照隔天那筆
+  elsif exists (select 1 from public.attendance a where a.person_id = v_pid and a.event_id = e.id and a.work_date = v_today + 1 and a.clock_in <= v_now) then
+    v_today := v_today + 1;
+    select s_in, s_out into v_s_in, v_s_out from public.today_schedule(v_pid, e.id, v_today);
+  -- 半夜前提早到：隔天的班 2 小時內開始、今天沒有班或已下班、沒有還沒簽退的紀錄，就算隔天的班（例如 00:00 的班 23:30 到）
+  elsif p_action in ('status', 'in') and (v_s_out is null or v_s_out <= v_now)
+    and not exists (select 1 from public.attendance a where a.person_id = v_pid and a.event_id = e.id and a.clock_in is not null and a.clock_out is null and a.clock_in > v_now - interval '20 hours')
+    and not exists (select 1 from public.attendance a where a.person_id = v_pid and a.event_id = e.id and a.work_date = v_today + 1) then
+    select s_in, s_out into v_n_in, v_n_out from public.today_schedule(v_pid, e.id, v_today + 1);
+    if v_n_in <= v_now + interval '2 hours' then
+      v_today := v_today + 1; v_s_in := v_n_in; v_s_out := v_n_out;
+      v_next := jsonb_build_object('state', 'none', 'clock_in', null, 'clock_out', null);
+    end if;
   end if;
   if p_action = 'status' then
     return jsonb_build_object('ok', true, 'event', e.name, 'me', (select name from public.people where id = v_pid), 'block', case
         when e.start_date is null or v_today < e.start_date or v_today > coalesce(e.end_date, e.start_date) then 'not_event_day'
         when exists (select 1 from public.shifts where event_id = e.id) and v_s_in is null then 'not_scheduled'
         end,
-      'sched_in', to_char(v_s_in at time zone 'Asia/Taipei', 'HH24:MI'), 'sched_out', to_char(v_s_out at time zone 'Asia/Taipei', 'HH24:MI')) || public.checkin_state(v_pid, e.id);
+      'sched_in', to_char(v_s_in at time zone 'Asia/Taipei', 'HH24:MI'), 'sched_out', to_char(v_s_out at time zone 'Asia/Taipei', 'HH24:MI')) || public.checkin_state(v_pid, e.id) || v_next;
   end if;
   if e.start_date is null or v_today < e.start_date or v_today > coalesce(e.end_date, e.start_date) + 1 then
     return jsonb_build_object('ok', false, 'error', 'not_event_day', 'event', e.name);
@@ -1852,7 +1866,7 @@ begin
         to_char(v_s_in at time zone 'Asia/Taipei', 'HH24:MI'), v_n, to_char(v_now at time zone 'Asia/Taipei', 'HH24:MI'));
     end if;
     if v_kind is not null and not coalesce(p_ack, false) then
-      return jsonb_build_object('ok', false, 'error', 'need_ack', 'event', e.name, 'notice', jsonb_build_object('kind', v_kind, 'minutes', v_n, 'text', v_text)) || public.checkin_state(v_pid, e.id);
+      return jsonb_build_object('ok', false, 'error', 'need_ack', 'event', e.name, 'notice', jsonb_build_object('kind', v_kind, 'minutes', v_n, 'text', v_text)) || public.checkin_state(v_pid, e.id) || v_next;
     end if;
     insert into public.attendance(person_id, event_id, work_date, clock_in, source, sched_in, sched_out, in_notice, in_notice_minutes, in_notice_text, in_ack_at, grace_minutes)
     values (v_pid, e.id, v_today, v_now, 'qr', v_s_in, v_s_out, v_kind, v_n, v_text, case when v_kind is not null then v_now end, public.event_grace(e.id));

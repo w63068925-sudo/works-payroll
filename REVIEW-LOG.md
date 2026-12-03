@@ -247,3 +247,7 @@
   Codex（Zook Waifdance，gpt-6-luna，medium）審確認視窗與簽到修正 3 項：崗位「確認發送」已是發送前的確認步驟（先顯示 LINE／Email 則數與額度，按確認才送），不再加視窗；payroll_clock 改為昨天班次已開始且未結束才算昨天（加 s_in <= now），並驗證今天的班不受影響；確認視窗加 Tab 焦點限制、關閉後焦點回原按鈕。完整回歸（00:2x 執行）PASS 全部 58 組。
 - 2026-12-03 v1.61：admin_event_core 加 stale（generated、published、employment，payroll_compute 應發與薪資單不同）；出勤／發布提醒、核准時提醒；payDur；手機 attb／attin 版面；拿掉集合（欄位保留，post_lines 不再附）。資料：5 張發布後才核准加班的薪資單改回草稿重算，待管理員重新發布。Codex（預設帳號，gpt-6-luna，medium）1 項：無薪資權限者也會觸發 stale 計算——只算 generated 且已發布的少量薪資單、結果會被遮蔽，影響小，暫不改。第 59 組單獨執行通過；整份回歸未重跑。
 - 2026-12-03 v1.62：regression.sql 第 1071–1074 行附近的戶名比對測試改用假名（原字串是否真人未查證；git 舊紀錄仍有）。只改測試，全 59 組以本機 PGlite 在多公司版函式上執行通過；未在正式資料庫重跑。純文字小改，Codex 併下一版審。
+- 2026-12-04 v1.63：取消已錄取班次先跳確認視窗（cancelNotify，用最新資料算，讀不到就中止）；payroll_clock 隔天班 2 小時內可前一晚簽到，已簽隔天班者過半夜前的狀態／重複簽到／簽退都照隔天那筆；後台改出勤依表定時間決定日期。測試：19i/19j 改寫、新增 19k–19x（22:05–23:57 才執行）。本機 PGlite 調整時鐘跑 00:00–23:56 共 13 個時刻全過，舊程式 23:30 會失敗；正式資料庫未跑。已知：23:58 跑時 45c 會失敗（測試本身，原有問題）。Gemini（hydrogen-high）額度用完，沒有審到。
+  Sonnet 子代理：已修提早簽到後過半夜前不能簽退、19l/19m/19t 測試不夠準、日班改到很晚會選到前一天；接受：19k 起只在晚上執行。
+  Codex 第一次（預設帳號，gpt-6-luna，xhigh，約 51k token）：已修提早簽到後重複簽到／查狀態回 not_event_day、確認視窗改用最新資料；不改：sched_in 格式（RPC 固定回 YYYY-MM-DDTHH:MM）。
+  Codex 第二次（Zook Waifdance，gpt-6-luna，xhigh，約 59k token）：已修讀不到最新資料時沿用舊資料；不改：20 小時以前未簽退的紀錄不擋新簽到（原有設計，由管理員補登）。
