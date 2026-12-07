@@ -1401,13 +1401,61 @@ begin
 end $function$
 ;
 
+CREATE OR REPLACE FUNCTION public.notify_shift_diff(p_old text, p_new text)
+ RETURNS text
+ LANGUAGE plpgsql
+ IMMUTABLE
+ SET search_path TO ''
+AS $function$
+-- 錄取通知的班表差異。p_old：上一則已送出的錄取通知全文（從裡面找「MM/DD（週）HH:MI–HH:MI」開頭的行）；p_new：現在的班表（每班一行）。
+-- 回傳 null：上一則看不到班表（當第一次通知）；''：班表沒變；其他：一行一項變更，以「・」開頭（下次比對時不會被當成班表行）。
+-- 同一天、同職務的班當成同一班改時間；其他是新增或取消。
+declare v_re constant text := '^\d\d/\d\d（[日一二三四五六]）\d\d:\d\d–\d\d:\d\d'; o text[]; n text[]; oo text[]; nn text[] := '{}'; used boolean[];
+  out text[] := '{}'; x text; i int; j int; hit int; best int; d int;
+begin
+  select coalesce(array_agg(m[1]), '{}') into o from regexp_matches(coalesce(p_old, ''), '^(\d\d/\d\d（[日一二三四五六]）\d\d:\d\d–\d\d:\d\d.*)$', 'gn') m;
+  if cardinality(o) = 0 then return null; end if;
+  n := coalesce(string_to_array(p_new, E'\n'), '{}');
+  -- 一行配一行（同樣的班出現兩次就要配兩次），配不到的才算變動
+  oo := o;
+  foreach x in array n loop
+    j := array_position(oo, x);
+    if j is null then nn := nn || x; else oo := oo[1:j - 1] || oo[j + 1:]; end if;
+  end loop;
+  if cardinality(oo) = 0 and cardinality(nn) = 0 then return ''; end if;
+  used := array_fill(false, array[cardinality(oo)]);
+  foreach x in array nn loop
+    -- 同一天、同職務的班有好幾個時，挑開始時間最接近的當成「改時間」的那一班
+    hit := null; best := null;
+    for i in 1 .. cardinality(oo) loop
+      if not used[i] and substring(oo[i] from '^\d\d/\d\d（.）') = substring(x from '^\d\d/\d\d（.）')
+         and regexp_replace(oo[i], v_re, '') = regexp_replace(x, v_re, '') then
+        d := abs(extract(epoch from substring(oo[i] from '(\d\d:\d\d)–')::time - substring(x from '(\d\d:\d\d)–')::time))::int;
+        if best is null or d < best then hit := i; best := d; end if;
+      end if;
+    end loop;
+    if hit is null then out := out || ('・新增 ' || x);
+    else
+      used[hit] := true;
+      out := out || ('・' || substring(x from '^\d\d/\d\d（.）') || substring(oo[hit] from '\d\d:\d\d–\d\d:\d\d') || ' → '
+                     || substring(x from '\d\d:\d\d–\d\d:\d\d') || regexp_replace(x, v_re, ''));
+    end if;
+  end loop;
+  for i in 1 .. cardinality(oo) loop
+    if not used[i] then out := out || ('・取消 ' || oo[i]); end if;
+  end loop;
+  return array_to_string(out, E'\n');
+end $function$
+;
+revoke all on function public.notify_shift_diff(text, text) from public, anon, authenticated;
+
 CREATE OR REPLACE FUNCTION public.notify_batch(p_limit integer)
  RETURNS jsonb
  LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO ''
 AS $function$
-declare v_claim uuid := gen_random_uuid(); r record; out jsonb := '[]'::jsonb; v_text text; v_lines text; v_site text := public.setting('site_url'); s public.payslips;
+declare v_diff text; v_ok boolean; v_claim uuid := gen_random_uuid(); r record; out jsonb := '[]'::jsonb; v_text text; v_lines text; v_site text := coalesce(public.setting('site_url'), ''); s public.payslips;
 begin
   for r in select n.*, p.name, p.line_user_id, e.name as event_name from public.notifications n join public.people p on p.id = n.person_id
            left join public.events e on e.id = n.event_id
@@ -1427,13 +1475,23 @@ begin
     v_text := r.body;
     if r.kind = 'accepted' then
       select string_agg(to_char(sh.work_date, 'MM/DD') || '（' || (array['日','一','二','三','四','五','六'])[extract(dow from sh.work_date)::int + 1] || '）'
-          || to_char(sh.start_time, 'HH24:MI') || '–' || to_char(sh.end_time, 'HH24:MI') || coalesce('　' || sh.role, ''), E'\n' order by sh.work_date, sh.start_time)
+          || to_char(sh.start_time, 'HH24:MI') || '–' || to_char(sh.end_time, 'HH24:MI') || coalesce('　' || regexp_replace(sh.role, '[[:cntrl:]]', ' ', 'g'), ''), E'\n' order by sh.work_date, sh.start_time)
       into v_lines
       from public.application_shifts x join public.applications a on a.id = x.application_id join public.shifts sh on sh.id = x.shift_id
       where a.person_id = r.person_id and a.event_id = r.event_id and a.status = 'active' and x.status = 'accepted';
       if v_lines is null then update public.notifications set status = 'skipped', error = 'no_longer_accepted' where id = r.id; continue; end if;
-      v_text := '【沃克思】' || r.name || ' 你好，你已錄取「' || r.event_name || '」：' || E'\n' || v_lines || E'\n\n'
-        || case when exists (select 1 from public.applications ca where ca.person_id = r.person_id and ca.event_id = r.event_id and ca.contract_accepted_at is not null) then '勞動契約已確認，可登入查看：' else '請登入確認勞動契約，確認後才算完成排班：' end || E'\n' || v_site;
+      v_ok := exists (select 1 from public.applications ca where ca.person_id = r.person_id and ca.event_id = r.event_id and ca.contract_accepted_at is not null);
+      -- 和上一則送出的錄取通知比：班表有改就寫出哪裡改了，沒改只是契約要重新確認就照實說（不再用「你已錄取」讓人以為重發）
+      -- 只認已送出（sent）的：上一則還在送出中時會拿更早那則比（可能重講一次），但不會因為上一則最後沒送成而漏發
+      v_diff := public.notify_shift_diff((select pn.body from public.notifications pn where pn.person_id = r.person_id and pn.event_id = r.event_id and pn.kind = 'accepted' and pn.channel = 'line' and pn.status = 'sent' and pn.id <> r.id order by pn.sent_at desc nulls last, pn.created_at desc limit 1), v_lines);
+      -- 班表沒變、契約也已確認：上一則已經講過，不再重發
+      if v_diff = '' and v_ok then update public.notifications set status = 'skipped', error = 'unchanged' where id = r.id; continue; end if;
+      -- 姓名、活動名、職務清掉換行等控制字元（Email 版本來就有清），換行後的文字才不會被下一次比對當成班表
+      v_text := '【沃克思】' || regexp_replace(r.name, '[[:cntrl:]]', ' ', 'g') || ' 你好，' || case
+          when v_diff is null then '你已錄取「' || regexp_replace(r.event_name, '[[:cntrl:]]', ' ', 'g') || '」：' || E'\n' || v_lines
+          when v_diff = '' then '「' || regexp_replace(r.event_name, '[[:cntrl:]]', ' ', 'g') || '」的勞動契約內容有更新，班表沒變：' || E'\n' || v_lines
+          else '「' || regexp_replace(r.event_name, '[[:cntrl:]]', ' ', 'g') || '」的班表有更新：' || E'\n' || v_diff || E'\n\n' || '目前班表：' || E'\n' || v_lines end
+        || E'\n\n' || case when v_ok then '勞動契約已確認，可登入查看：' when v_diff is null then '請登入確認勞動契約，確認後才算完成排班：' else '請登入重新確認勞動契約，確認後才算完成排班：' end || E'\n' || v_site;
     elsif r.kind = 'payslip' then
       select * into s from public.payslips where id = r.ref_id;
       if s.id is null or s.status <> 'published' then update public.notifications set status = 'skipped', error = 'not_published' where id = r.id; continue; end if;
@@ -3994,7 +4052,7 @@ AS $function$
 -- 額度不夠時先寄未簽退、前一天提醒，再寄錄取、薪資單、補資料提醒；提醒類超過 24 小時就不寄
 -- 只送 HMAC 簽章，不送密鑰（pg_net 佇列表 PUBLIC 可讀）。簽章：notify|sha256(to)|sha256(subject)|sha256(text)|nonce|ts，各欄位定長或不含分隔符，不能重新切割
 -- 送出後先標「sending」，下一輪看 Apps Script 的回應（ok／dup 才算寄出；quota 三小時後重試；其他錯誤重試，滿 3 次轉失敗）
-declare v_url text := nullif(btrim(coalesce(public.setting('mail_webapp_url'), '')), ''); v_key text := nullif(btrim(coalesce(public.setting('mail_key'), '')), '');
+declare v_diff text; v_ok boolean; v_url text := nullif(btrim(coalesce(public.setting('mail_webapp_url'), '')), ''); v_key text := nullif(btrim(coalesce(public.setting('mail_key'), '')), '');
   v_site text := coalesce(public.setting('site_url'), ''); v_room int; r record; v_lines text; v_text text; v_subject text; v_ts bigint; v_sent int := 0;
   v_req bigint; v_nonce text; v_res text; s public.payslips;
 begin
@@ -4035,9 +4093,21 @@ begin
       from public.application_shifts x join public.applications a on a.id = x.application_id join public.shifts sh on sh.id = x.shift_id
       where a.person_id = r.person_id and a.event_id = r.event_id and a.status = 'active' and x.status = 'accepted';
       if v_lines is null then update public.notifications set status = 'skipped', error = 'no_longer_accepted' where id = r.id; continue; end if;
-      v_subject := '【沃克思】錄取通知：' || r.event_name;
-      v_text := '你已錄取「' || r.event_name || '」，上班時間：' || E'\n' || v_lines || E'\n\n'
-        || case when exists (select 1 from public.applications ca where ca.person_id = r.person_id and ca.event_id = r.event_id and ca.contract_accepted_at is not null) then '勞動契約已確認，可登入查看：' else '請登入確認勞動契約，確認後才算完成排班：' end || E'\n' || v_site;
+      v_ok := exists (select 1 from public.applications ca where ca.person_id = r.person_id and ca.event_id = r.event_id and ca.contract_accepted_at is not null);
+      v_diff := public.notify_shift_diff((select pn.body from public.notifications pn where pn.person_id = r.person_id and pn.event_id = r.event_id and pn.kind = 'accepted' and pn.channel = 'mail' and pn.status = 'sent' and pn.id <> r.id order by pn.sent_at desc nulls last, pn.created_at desc limit 1), v_lines);
+      -- 班表沒變、契約也已確認：上一則已經講過，不再重發
+      if v_diff = '' and v_ok then update public.notifications set status = 'skipped', error = 'unchanged' where id = r.id; continue; end if;
+      if v_diff is null then
+        v_subject := '【沃克思】錄取通知：' || r.event_name;
+        v_text := '你已錄取「' || r.event_name || '」，上班時間：' || E'\n' || v_lines;
+      elsif v_diff = '' then
+        v_subject := '【沃克思】請重新確認勞動契約：' || r.event_name;
+        v_text := '「' || r.event_name || '」的勞動契約內容有更新，班表沒變：' || E'\n' || v_lines;
+      else
+        v_subject := '【沃克思】班表有更新：' || r.event_name;
+        v_text := '「' || r.event_name || '」的班表有更新：' || E'\n' || v_diff || E'\n\n' || '目前班表：' || E'\n' || v_lines;
+      end if;
+      v_text := v_text || E'\n\n' || case when v_ok then '勞動契約已確認，可登入查看：' when v_diff is null then '請登入確認勞動契約，確認後才算完成排班：' else '請登入重新確認勞動契約，確認後才算完成排班：' end || E'\n' || v_site;
     elsif r.kind = 'reminder' then
       if r.body is null then update public.notifications set status = 'skipped', error = 'unsupported' where id = r.id; continue; end if;
       v_subject := '【沃克思】明天上班提醒：' || r.event_name;

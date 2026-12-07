@@ -2288,7 +2288,7 @@ async function viewSettings(tab) {
       ['checkout', '未簽退', '班次結束 30 分鐘後仍未簽退（沒有班次則上班 10 小時後）'], ['payslip', '薪資單', '薪資單發布後約 2 分鐘'], ['docs', '補資料提醒', '在活動「發布」步驟按「提醒補資料」時'], ['post', '崗位安排', '在活動「崗位」按「儲存並發送」約 2 分鐘後；有綁 LINE 的人發 LINE，這裡只寄給沒綁 LINE 的人']];
     const KN = Object.fromEntries(MK.map(([k, t]) => [k, t]));
     const MST = { sending: ['寄送中', ''], sent: ['已寄出', 'ok'], pending: ['等待中', ''], skipped: ['未寄', 'warn'], failed: ['失敗', 'error'] };
-    const MWHY = { quota: 'Gmail 今日額度已滿，稍後重試', no_response: '寄信服務沒有回應', denied: '寄信驗證失敗', disabled: 'Email 通知已關閉', no_longer_accepted: '已取消錄取', not_published: '已取消發布', already_out: '已簽退', expired: '過期未寄', already_complete: '已補齊', no_email: '沒有 Email', unsupported: '不寄 Email' };
+    const MWHY = { quota: 'Gmail 今日額度已滿，稍後重試', no_response: '寄信服務沒有回應', denied: '寄信驗證失敗', disabled: 'Email 通知已關閉', no_longer_accepted: '已取消錄取', unchanged: '內容沒變，不重發', not_published: '已取消發布', already_out: '已簽退', expired: '過期未寄', already_complete: '已補齊', no_email: '沒有 Email', unsupported: '不寄 Email' };
     const kinds = new Set(m.kinds || []);
     body = `${m.ready ? '' : '<div class="msg warn">寄信服務還沒設定好：請到「公司資料 › 新人建檔驗證信」填入 Apps Script 網址與密鑰（與 Apps Script 指令碼屬性 MAIL_KEY 相同），否則 Email 不會寄出。</div>'}
       <div class="stats"><div class="card stat"><div class="k">有 Email 的人</div><div class="v">${m.with_email} / ${m.people}</div></div>
@@ -2312,7 +2312,7 @@ async function viewSettings(tab) {
     S.lineSt = undefined;
     const KIND = { accepted: '錄取', reminder: '前一天提醒', checkout: '未簽退', payslip: '薪資單', test: '測試', docs: '補資料提醒' };
     const NST = { sending: ['送出中', ''], sent: ['已送出', 'ok'], pending: ['等待中', ''], skipped: ['未送', 'warn'], failed: ['失敗', 'error'] };
-    const WHY = { quota: 'Gmail 今日額度已滿，稍後重試', no_response: '寄信服務沒有回應', denied: '寄信驗證失敗', not_linked: '本人未綁定', disabled: '通知已關閉', no_longer_accepted: '已取消錄取', not_published: '已取消發布', already_out: '已簽退', expired: '過期未送', already_complete: '已補齊', no_email: '沒有 Email', unsupported: '不寄 Email' };
+    const WHY = { quota: 'Gmail 今日額度已滿，稍後重試', no_response: '寄信服務沒有回應', denied: '寄信驗證失敗', not_linked: '本人未綁定', disabled: '通知已關閉', no_longer_accepted: '已取消錄取', unchanged: '內容沒變，不重發', not_published: '已取消發布', already_out: '已簽退', expired: '過期未送', already_complete: '已補齊', no_email: '沒有 Email', unsupported: '不寄 Email' };
     const hook = LINE_FN;
     // 金鑰沒設好：等待中的通知永遠不會送出，不讓人以為快送了；測試訊息也送不出去
     const lineOff = !st.ok || !st.configured || !st.valid;

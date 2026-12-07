@@ -1483,5 +1483,103 @@ begin
     end;
   end;
 
-  if fails = '' then raise exception 'PASS 全部 59 組測試通過'; else raise exception 'FAIL%', fails; end if;
+  -- 60. 錄取通知和上一則比：改班表時寫出哪裡改了（舊→新）、只有契約要重新確認時照實說、班表和契約都沒變就不重發；Email 版同樣
+  declare e60 uuid; p60 uuid; sa60 uuid; sb60 uuid; ap60 uuid; d60 date := v_today + 60; t60 text; n60 uuid;
+  begin
+    create function pg_temp.line60(p uuid) returns text language plpgsql as $f$
+      declare r jsonb; x jsonb;
+      begin
+        update public.notifications set send_after = now() where person_id = p and status = 'pending' and channel = 'line';
+        r := public.notify_batch(50);
+        select y.v into x from jsonb_array_elements(r) y(v) join public.notifications n on n.id = (y.v->>'id')::uuid where n.person_id = p;
+        if x is null then return null; end if;
+        perform public.notify_mark(jsonb_build_array(jsonb_build_object('id', x->>'id', 'claim', x->>'claim', 'status', 'sent')));
+        -- 整段測試是同一個交易，now() 不會變；記下實際時間，才分得出哪一則是最新送出的
+        update public.notifications set sent_at = clock_timestamp() where id = (x->>'id')::uuid;
+        return x->>'text';
+      end $f$;
+    create function pg_temp.sign60(a uuid) returns void language plpgsql as $f$
+      declare t text := public.payroll_contract_text(a);
+      begin
+        update public.applications set contract_accepted_at = now(), contract_text = t where id = a;
+        insert into public.contract_history(application_id, text, text_hash, accepted_at) values (a, t, md5(t), now());
+      end $f$;
+    -- 比對函式本身
+    if public.notify_shift_diff('沒有班表的內容', '12/12（六）03:00–11:00') is not null then fails := fails || ' [60a no old schedule]'; end if;
+    if public.notify_shift_diff('你已錄取：' || E'\n' || '12/12（六）03:00–11:00　早班' || E'\n\n' || '網址', '12/12（六）03:00–11:00　早班') is distinct from '' then fails := fails || ' [60b unchanged]'; end if;
+    if public.notify_shift_diff('・12/12（六）02:30–11:00 → 03:00–11:00　早班' || E'\n\n' || '目前班表：' || E'\n' || '12/12（六）03:00–11:00　早班', '12/12（六）03:00–11:00　早班') is distinct from ''
+       then fails := fails || ' [60c change lines not schedule]'; end if;
+    if public.notify_shift_diff('12/12（六）02:30–11:00　早班' || E'\n' || '12/13（日）10:00–14:00　PT', '12/12（六）03:00–11:00　早班' || E'\n' || '12/14（一）10:00–14:00　PT')
+       is distinct from '・12/12（六）02:30–11:00 → 03:00–11:00　早班' || E'\n' || '・新增 12/14（一）10:00–14:00　PT' || E'\n' || '・取消 12/13（日）10:00–14:00　PT'
+       then fails := fails || ' [60d diff ' || coalesce(public.notify_shift_diff('12/12（六）02:30–11:00　早班' || E'\n' || '12/13（日）10:00–14:00　PT', '12/12（六）03:00–11:00　早班' || E'\n' || '12/14（一）10:00–14:00　PT'), 'null') || ']'; end if;
+    -- 同樣的班少一個也算變動；同日同職務挑開始時間最接近的；沒有職務
+    if public.notify_shift_diff('12/12（六）09:00–13:00　A' || E'\n' || '12/12（六）09:00–13:00　A', '12/12（六）09:00–13:00　A') is distinct from '・取消 12/12（六）09:00–13:00　A' then fails := fails || ' [60n duplicate lines]'; end if;
+    if public.notify_shift_diff('12/12（六）09:00–13:00　A' || E'\n' || '12/12（六）14:00–18:00　A', '12/12（六）15:00–19:00　A')
+       is distinct from '・12/12（六）14:00–18:00 → 15:00–19:00　A' || E'\n' || '・取消 12/12（六）09:00–13:00　A' then fails := fails || ' [60o nearest shift]'; end if;
+    if public.notify_shift_diff('12/12（六）22:00–06:00', '12/12（六）23:00–06:00') is distinct from '・12/12（六）22:00–06:00 → 23:00–06:00' then fails := fails || ' [60p no role overnight]'; end if;
+    if has_function_privilege('anon', 'public.notify_shift_diff(text, text)', 'execute') or has_function_privilege('authenticated', 'public.notify_shift_diff(text, text)', 'execute') then fails := fails || ' [60e grants]'; end if;
+    -- 實際流程（LINE＋Email）
+    -- 訊息最後附網址：測試環境沒設就整則是空的，先補一個
+    update public.app_settings set value = 'https://example.com/' where key = 'site_url' and coalesce(btrim(value), '') = '';
+    insert into public.app_settings(key, value) select 'site_url', 'https://example.com/' where not exists (select 1 from public.app_settings where key = 'site_url');
+    update public.app_settings set value = 'https://example.invalid/exec' where key = 'mail_webapp_url';
+    update public.app_settings set value = 'regression-mail-key' where key = 'mail_key';
+    perform public.admin_mail_notify(atok, '{"enabled":true,"kinds":["accepted"]}');
+    update public.notifications set send_after = now() + interval '1 year' where status = 'pending';
+    insert into public.events(employer_id, name, start_date, end_date, default_hourly_rate) values (emp, '回歸60', d60, d60 + 1, 200) returning id into e60;
+    insert into public.people(national_id, name, birth_date, profile_source, line_user_id, email) values ('Z999990601', '測試六十', '2000-01-01', 'test', 'Uregress60', 'r60@example.com') returning id into p60;
+    insert into public.shifts(event_id, work_date, start_time, end_time, role, headcount) values (e60, d60, '02:30', '11:00', '早班', 2) returning id into sa60;
+    insert into public.shifts(event_id, work_date, start_time, end_time, role, headcount) values (e60, d60 + 1, '10:00', '14:00', 'PT', 2) returning id into sb60;
+    insert into public.applications(event_id, person_id, status) values (e60, p60, 'active') returning id into ap60;
+    insert into public.application_shifts(application_id, shift_id, status) values (ap60, sa60, 'accepted');
+    perform pg_temp.sign60(ap60);
+    t60 := pg_temp.line60(p60);
+    if t60 is null or t60 not like '%你已錄取「回歸60」%02:30–11:00　早班%勞動契約已確認%' then fails := fails || ' [60f first notice ' || coalesce(t60, 'null') || ']'; end if;
+    update public.notifications set send_after = now() where person_id = p60 and channel = 'mail' and status = 'pending';
+    perform public.mail_flush();
+    update public.notifications set status = 'sent', sent_at = clock_timestamp() where person_id = p60 and channel = 'mail' and status = 'sending';
+    -- 改開始時間：契約失效，通知寫出 舊→新，不再寫「你已錄取」
+    r := public.admin_save_shifts(atok, e60, sa60, jsonb_build_object('work_date', d60, 'start', '03:00', 'end', '11:00', 'role', '早班', 'headcount', 2));
+    if (r->>'ok')::boolean is not true or (select contract_accepted_at from public.applications where id = ap60) is not null then fails := fails || ' [60g recheck ' || r::text || ']'; end if;
+    t60 := pg_temp.line60(p60);
+    if t60 is null or t60 like '%你已錄取%' or t60 not like '%「回歸60」的班表有更新%・%02:30–11:00 → 03:00–11:00　早班%目前班表：%03:00–11:00　早班%請登入重新確認勞動契約%'
+       then fails := fails || ' [60h change notice ' || coalesce(t60, 'null') || ']'; end if;
+    update public.notifications set send_after = now() where person_id = p60 and channel = 'mail' and status = 'pending';
+    perform public.mail_flush();
+    if not exists (select 1 from public.notifications where person_id = p60 and channel = 'mail' and status = 'sending'
+                   and body like '%班表有更新%02:30–11:00 → 03:00–11:00　早班%請登入重新確認勞動契約%' and body not like '%你已錄取%')
+       or not exists (select 1 from net.http_request_queue q where convert_from(q.body, 'UTF8') like '%班表有更新：回歸60%') then fails := fails || ' [60i mail change notice]'; end if;
+    update public.notifications set status = 'sent', sent_at = clock_timestamp() where person_id = p60 and channel = 'mail' and status = 'sending';
+    -- 重新確認後又排到一則：班表、契約都沒變，不重發（LINE、Email 都一樣）
+    perform pg_temp.sign60(ap60);
+    insert into public.notifications(person_id, event_id, kind) values (p60, e60, 'accepted') returning id into n60;
+    t60 := pg_temp.line60(p60);
+    if t60 is not null or (select status || ':' || error from public.notifications where id = n60) <> 'skipped:unchanged' then fails := fails || ' [60j unchanged skipped ' || coalesce(t60, '') || ']'; end if;
+    insert into public.notifications(person_id, event_id, kind, channel) values (p60, e60, 'accepted', 'mail') returning id into n60;
+    perform public.mail_flush();
+    if (select status || ':' || error from public.notifications where id = n60) <> 'skipped:unchanged' then fails := fails || ' [60j2 mail unchanged ' || (select status || ':' || coalesce(error, '') from public.notifications where id = n60) || ']'; end if;
+    -- 只改時薪：班表沒變但契約要重新確認
+    update public.events set default_hourly_rate = 210 where id = e60;
+    t60 := pg_temp.line60(p60);
+    if (select contract_accepted_at from public.applications where id = ap60) is not null or t60 is null or t60 like '%你已錄取%'
+       or t60 not like '%勞動契約內容有更新，班表沒變%03:00–11:00　早班%請登入重新確認勞動契約%' then fails := fails || ' [60k terms only ' || coalesce(t60, 'null') || ']'; end if;
+    -- 多錄取一班、再取消：寫「新增」「取消」
+    insert into public.application_shifts(application_id, shift_id, status) values (ap60, sb60, 'accepted');
+    t60 := pg_temp.line60(p60);
+    if t60 is null or t60 not like '%・新增 %10:00–14:00　PT%目前班表：%03:00–11:00　早班%10:00–14:00　PT%' then fails := fails || ' [60l added ' || coalesce(t60, 'null') || ']'; end if;
+    update public.application_shifts set status = 'rejected' where application_id = ap60 and shift_id = sb60;
+    insert into public.notifications(person_id, event_id, kind) values (p60, e60, 'accepted');
+    t60 := pg_temp.line60(p60);
+    if t60 is null or t60 not like '%・取消 %10:00–14:00　PT%' or t60 like '%・新增%' then fails := fails || ' [60m removed ' || coalesce(t60, 'null') || ']'; end if;
+    -- 活動名稱裡有換行、後面接像班表的字：訊息裡清成空白，下一則不會多出假的「取消」
+    update public.events set name = '回歸60' || E'\n' || '12/31（四）09:00–18:00　假' where id = e60;
+    insert into public.notifications(person_id, event_id, kind) values (p60, e60, 'accepted');
+    t60 := pg_temp.line60(p60);
+    if t60 is null or t60 like '%' || E'\n' || '12/31（四）%' then fails := fails || ' [60q newline in name ' || coalesce(t60, 'null') || ']'; end if;
+    insert into public.notifications(person_id, event_id, kind) values (p60, e60, 'accepted');
+    t60 := pg_temp.line60(p60);
+    if t60 is null or t60 like '%・%' or t60 not like '%班表沒變%' then fails := fails || ' [60r fake line counted ' || coalesce(t60, 'null') || ']'; end if;
+  end;
+
+  if fails = '' then raise exception 'PASS 全部 60 組測試通過'; else raise exception 'FAIL%', fails; end if;
 end $$;
