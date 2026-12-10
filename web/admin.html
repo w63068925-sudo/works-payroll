@@ -112,9 +112,12 @@ tbody tr.on{background:var(--accent-soft)}
 .dim{color:var(--muted);font-size:12.5px}
 /* 左右分割 */
 .split{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(330px,1fr);gap:16px;align-items:start}
+/* 設定頁：右邊固定寬的表單欄；窄螢幕一樣收成一欄（不要寫在 style 裡，會蓋掉下面的 @media） */
+.split.rcol{grid-template-columns:minmax(0,1fr) minmax(300px,380px)}
+.split.rcol.rnarrow{grid-template-columns:minmax(0,1fr) minmax(280px,360px)}
 .detail{position:sticky;top:16px;max-height:calc(100vh - 32px);overflow:auto;padding:16px 18px}
 .detail .x{float:right}
-@media (max-width:1080px){.split{grid-template-columns:minmax(0,1fr)}.detail{position:static;max-height:none}}
+@media (max-width:1080px){.split,.split.rcol,.split.rcol.rnarrow{grid-template-columns:minmax(0,1fr)}.detail{position:static;max-height:none}}
 /* 窄螢幕：捲到明細後，右下角有「返回名單」 */
 .backlist{display:none}
 /* 手機：人員名單收掉電話欄（點進去看得到），四欄塞得下 */
@@ -2249,14 +2252,14 @@ async function viewSettings(tab) {
         <div id="mm" style="margin-top:12px"></div><button class="btn block">儲存寄信設定</button></form>`;
   } else if (tab === 'holidays') {
     const r = await rpc('admin_holidays', { p_set: null });
-    body = `<div class="split" style="grid-template-columns:minmax(0,1fr) minmax(280px,360px)"><div class="card tablebox"><table><thead><tr><th>日期</th><th>名稱</th><th></th></tr></thead>
+    body = `<div class="split rcol rnarrow"><div class="card tablebox"><table><thead><tr><th>日期</th><th>名稱</th><th></th></tr></thead>
       <tbody>${r.holidays.map(h => `<tr><td>${esc(d(h.day))}</td><td>${esc(h.name)}</td><td class="r"><button class="link" data-del="${esc(h.day)}">刪除</button></td></tr>`).join('')}</tbody></table></div>
       <form id="hf" class="card pad"><b>新增</b><p class="sub" style="margin:4px 0 0">這些日期出勤會自動加倍計薪。請對照<a href="https://www.dgpa.gov.tw/informationlist?uid=30" target="_blank" rel="noopener">人事行政總處辦公日曆表</a>核對，補假日也要加。</p>
       <label for="hd">日期</label><input id="hd" type="date" required><label for="hn">名稱</label><input id="hn" type="text" placeholder="國慶日" required>
       <div id="dm" style="margin-top:12px"></div><button class="btn block">新增</button></form></div>`;
   } else if (tab === 'wages') {
     const r = await rpc('admin_min_wages', { p_set: null });
-    body = `<div class="split" style="grid-template-columns:minmax(0,1fr) minmax(280px,360px)"><div class="card tablebox"><table><thead><tr><th>生效日</th><th class="r">每小時</th><th class="r">每月</th></tr></thead>
+    body = `<div class="split rcol rnarrow"><div class="card tablebox"><table><thead><tr><th>生效日</th><th class="r">每小時</th><th class="r">每月</th></tr></thead>
       <tbody>${r.rows.map(w => `<tr><td>${esc(d(w.effective_from))}</td><td class="r">${money(w.hourly)}</td><td class="r">${money(w.monthly)}</td></tr>`).join('')}</tbody></table></div>
       <form id="wf" class="card pad"><b>新增或修改</b><p class="sub" style="margin:4px 0 0">依勞動部公告填寫。算薪時會用工作日當天適用的金額檢查時薪。</p>
       <label for="wd">生效日</label><input id="wd" type="date" required><label for="wh">每小時最低工資</label><input id="wh" type="text" inputmode="decimal" required>
@@ -2294,7 +2297,7 @@ async function viewSettings(tab) {
       <div class="stats"><div class="card stat"><div class="k">有 Email 的人</div><div class="v">${m.with_email} / ${m.people}</div></div>
         <div class="card stat"><div class="k">近 24 小時已寄</div><div class="v">${m.sent_24h}</div><div class="dim">上限 75 封（含建檔驗證信）</div></div>
         <div class="card stat"><div class="k">等待寄出</div><div class="v" style="${!m.ready && m.pending ? 'color:var(--warn)' : ''}">${m.pending}</div></div></div>
-      <div class="split" style="grid-template-columns:minmax(0,1fr) minmax(300px,380px)"><div>
+      <div class="split rcol"><div>
         <div class="card tablebox"><table><thead><tr><th>時間</th><th>類型</th><th>對象</th><th>狀態</th></tr></thead>
         <tbody>${(m.recent || []).map(n => `<tr><td>${esc(d(n.at))} ${esc(new Intl.DateTimeFormat('zh-TW', { timeZone: 'Asia/Taipei', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(n.at)))}</td><td>${esc(KN[n.kind] || n.kind)}</td>
           <td>${esc(n.name)}${n.event ? '<div class="dim">' + esc(n.event) + '</div>' : ''}</td><td><span class="badge ${(MST[n.status] || ['', ''])[1]}">${esc((MST[n.status] || [n.status])[0])}</span>${n.error ? '<div class="dim">' + esc(MWHY[n.error] || n.error) + '</div>' : ''}</td></tr>`).join('') || '<tr><td colspan="4" class="empty">還沒有 Email 通知紀錄</td></tr>'}</tbody></table></div>
@@ -2326,7 +2329,7 @@ async function viewSettings(tab) {
         <div class="card stat"><div class="k">本月已送出</div><div class="v">${ov.month.sent}</div></div>
         <div class="card stat"><div class="k">本月未送（未綁定等）</div><div class="v">${ov.month.skipped}</div></div>
         <div class="card stat"><div class="k">等待發送</div><div class="v" style="${lineOff && ov.pending ? 'color:var(--warn)' : ''}">${ov.pending}</div>${lineOff ? '<div class="dim">LINE 未設定好，通知不會送出</div>' : ''}</div></div>
-      <div class="split" style="grid-template-columns:minmax(0,1fr) minmax(300px,380px)"><div>
+      <div class="split rcol"><div>
         <div class="card tablebox"><table><thead><tr><th>時間</th><th>類型</th><th>對象</th><th>狀態</th></tr></thead>
         <tbody>${ov.recent.map(n => `<tr title="${esc(n.body || '')}"><td>${esc(d(n.at))} ${esc(new Intl.DateTimeFormat('zh-TW', { timeZone: 'Asia/Taipei', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(n.at)))}</td><td>${esc(KIND[n.kind] || n.kind)}${n.channel === 'mail' ? ' <span class="badge">Email</span>' : ''}</td>
           <td>${esc(n.name)}${n.event ? '<div class="dim">' + esc(n.event) + '</div>' : ''}</td><td><span class="badge ${NST[n.status][1]}">${NST[n.status][0]}</span>${n.error ? '<div class="dim">' + esc(WHY[n.error] || n.error) + '</div>' : ''}</td></tr>`).join('') || '<tr><td colspan="4" class="empty">還沒有通知紀錄</td></tr>'}</tbody></table></div>
@@ -2366,7 +2369,7 @@ async function viewSettings(tab) {
     const roleSel = (id, cur, dis) => `<select data-role-of="${esc(id)}" style="width:auto;height:34px" ${dis ? 'disabled' : ''}>${roles.map(x => `<option value="${esc(x.id)}" ${x.id === cur ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`;
     S.roleEdit = S.roleEdit || null;
     const ed = roles.find(x => x.id === S.roleEdit) || (S.roleEdit === 'new' ? { id: '', name: '', perms: [] } : null);
-    body = `<div class="split" style="grid-template-columns:minmax(0,1fr) minmax(300px,380px)"><div>
+    body = `<div class="split rcol"><div>
       <h2 style="margin-top:0">後台帳號</h2>
       <div class="card tablebox"><table><thead><tr><th>帳號</th><th>角色</th><th>建立</th><th>最近登入</th><th></th></tr></thead>
       <tbody>${r.admins.map(a => `<tr><td><b>${esc(a.username)}</b>${a.is_self ? ' <span class="badge ok">你</span>' : ''}${a.locked ? ' <span class="badge warn">鎖定中</span>' : ''}${a.created_by ? '<div class="dim">由 ' + esc(a.created_by) + ' 新增</div>' : ''}</td>
