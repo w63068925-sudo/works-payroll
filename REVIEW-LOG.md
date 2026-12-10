@@ -256,3 +256,4 @@
   上線（2026-12-07，Sean 同意）：套用前比對正式環境 notify_batch、mail_flush 與上一版完全一致；套用後三個函式內容與本檔一致、anon／authenticated 不能執行；用本案真實班表比對結果只列出改時間的那一班；後台網站已出現「內容沒變，不重發」。
 - 2026-12-10 v1.65 設定頁手機排版（使用者截圖：LINE 通知頁文字一字一行、看不到通知明細、設定區超出畫面）：5 個設定分頁的 .split 用 inline style 寫死 grid-template-columns，蓋掉 1080px 以下收成一欄的 @media，手機左欄寬 0。改用 .split.rcol／.split.rcol.rnarrow，@media 一併列入。只改 CSS；本機 375px 實測兩欄皆整寬、頁面不溢出，1280px 右欄 380／360 與原本一致。
   Gemini（Hydrogen）額度用完、Codex 兩個帳號都低於 20%（結束碼 3），只用 Sonnet 子代理審查。Sonnet：已修第一版類別名 side 與左側主選單 .side 撞名（會吃到 sticky、100vh、padding、底色），改名 rcol／rnarrow；確認 @media 優先序正確、其他 inline grid 都是 auto-fill 不受影響。
+  上線（2026-12-10，Sean 同意）：推 dc4a914，GitHub Pages 約 30 秒後提供新版（admin.html 有 5 處 rcol、devlog 為 v1.65）。只改前端，沒動資料庫與後台程式。
