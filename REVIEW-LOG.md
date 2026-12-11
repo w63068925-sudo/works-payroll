@@ -257,3 +257,4 @@
 - 2026-12-10 v1.65 設定頁手機排版（使用者截圖：LINE 通知頁文字一字一行、看不到通知明細、設定區超出畫面）：5 個設定分頁的 .split 用 inline style 寫死 grid-template-columns，蓋掉 1080px 以下收成一欄的 @media，手機左欄寬 0。改用 .split.rcol／.split.rcol.rnarrow，@media 一併列入。只改 CSS；本機 375px 實測兩欄皆整寬、頁面不溢出，1280px 右欄 380／360 與原本一致。
   Gemini（Hydrogen）額度用完、Codex 兩個帳號都低於 20%（結束碼 3），只用 Sonnet 子代理審查。Sonnet：已修第一版類別名 side 與左側主選單 .side 撞名（會吃到 sticky、100vh、padding、底色），改名 rcol／rnarrow；確認 @media 優先序正確、其他 inline grid 都是 auto-fill 不受影響。
   上線（2026-12-10，Sean 同意）：推 dc4a914，GitHub Pages 約 30 秒後提供新版（admin.html 有 5 處 rcol、devlog 為 v1.65）。只改前端，沒動資料庫與後台程式。
+- 2026-12-11 關閉 Email 通知（Sean 指示）：兩週使用檢查發現 mail_notify 開著但 mail_key 從未設定，Email 一封都沒寄出（52 封錄取通知已逾期、57 封卡在等待）。照 admin_mail_notify 的做法在同一交易內：mail_notify 改 false（類別 accepted,post 保留）、57 封 pending 標成 skipped/disabled、audit_log 記 mail_notify_settings。新通知由 mail_kind_on 擋下，不會再排 Email。要恢復：在後台填寄信密鑰後，到「設定 › Email 通知」重新打開。
