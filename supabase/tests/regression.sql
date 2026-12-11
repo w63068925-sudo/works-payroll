@@ -1581,5 +1581,45 @@ begin
     if t60 is null or t60 like '%・%' or t60 not like '%班表沒變%' then fails := fails || ' [60r fake line counted ' || coalesce(t60, 'null') || ']'; end if;
   end;
 
-  if fails = '' then raise exception 'PASS 全部 60 組測試通過'; else raise exception 'FAIL%', fails; end if;
+  -- 61. 後台保持登入：登入後 5 分鐘內可延長到 30 天、之後每次打開再延長；沒勾選的舊登入不能事後延長；登出後失效
+  declare k1 text := encode(extensions.gen_random_bytes(16), 'hex'); k2 text := encode(extensions.gen_random_bytes(16), 'hex'); aid uuid; x timestamptz; n int;
+  begin
+    select id into aid from public.admins where username = 'regression-admin';
+    insert into public.admin_sessions(token_hash, admin_id, expires_at) values (encode(extensions.digest(k1, 'sha256'), 'hex'), aid, now() + interval '8 hours');
+    insert into public.admin_sessions(token_hash, admin_id, expires_at, created_at) values (encode(extensions.digest(k2, 'sha256'), 'hex'), aid, now() + interval '8 hours', now() - interval '10 minutes');
+    r := public.admin_remember(k1);
+    select expires_at into x from public.admin_sessions where token_hash = encode(extensions.digest(k1, 'sha256'), 'hex');
+    if not coalesce((r->>'ok')::boolean, false) or x < now() + interval '29 days' then fails := fails || ' [61a remember ' || r || ']'; end if;
+    -- 已是保持登入：過了 5 分鐘仍可再延長
+    update public.admin_sessions set created_at = now() - interval '20 days', expires_at = now() + interval '10 days' where token_hash = encode(extensions.digest(k1, 'sha256'), 'hex');
+    r := public.admin_remember(k1);
+    select expires_at into x from public.admin_sessions where token_hash = encode(extensions.digest(k1, 'sha256'), 'hex');
+    if not coalesce((r->>'ok')::boolean, false) or x < now() + interval '29 days' then fails := fails || ' [61b slide ' || r || ']'; end if;
+    r := public.admin_remember(k2);
+    select expires_at into x from public.admin_sessions where token_hash = encode(extensions.digest(k2, 'sha256'), 'hex');
+    if r->>'error' is distinct from 'not_allowed' or x > now() + interval '9 hours' then fails := fails || ' [61c late remember ' || r || ']'; end if;
+    r := public.admin_remember('not-a-token');
+    if r->>'error' is distinct from 'session' then fails := fails || ' [61d bad token ' || r || ']'; end if;
+    r := public.admin_logout(k1);
+    if public.admin_actor(k1, 'any') is not null or public.admin_remember(k1)->>'error' is distinct from 'session' then fails := fails || ' [61e logout]'; end if;
+    -- 過期的保持登入不能再延長
+    update public.admin_sessions set expires_at = now() - interval '1 minute', remember = true where token_hash = encode(extensions.digest(k2, 'sha256'), 'hex');
+    if public.admin_remember(k2)->>'error' is distinct from 'session' then fails := fails || ' [61f expired]'; end if;
+    if has_function_privilege('anon', 'public.admin_remember(text)', 'execute') is not true then fails := fails || ' [61g grant]'; end if;
+    -- 用 admin_login 建的登入預設不是保持登入；第一次改成保持登入記一筆稽核，之後延長不再記
+    update public.admins set password_hash = extensions.crypt('remember-pw1', extensions.gen_salt('bf', 4)) where id = aid;
+    r := public.admin_login('regression-admin', 'remember-pw1'); k1 := r->>'token';
+    if k1 is null or (select remember from public.admin_sessions where token_hash = encode(extensions.digest(k1, 'sha256'), 'hex')) is distinct from false
+      or (select expires_at from public.admin_sessions where token_hash = encode(extensions.digest(k1, 'sha256'), 'hex')) > now() + interval '8 hours 1 minute' then fails := fails || ' [61h login default ' || r || ']'; end if;
+    select count(*) into n from public.audit_log where actor = 'regression-admin' and action = 'admin_remember';
+    r := public.admin_remember(k1); r := public.admin_remember(k1);
+    if (select count(*) from public.audit_log where actor = 'regression-admin' and action = 'admin_remember') <> n + 1 then fails := fails || ' [61i audit]'; end if;
+    -- 改密碼時，其他裝置上的保持登入一併失效
+    k2 := encode(extensions.gen_random_bytes(16), 'hex');
+    insert into public.admin_sessions(token_hash, admin_id, expires_at, remember) values (encode(extensions.digest(k2, 'sha256'), 'hex'), aid, now() + interval '30 days', true);
+    r := public.admin_change_password(k1, 'remember-pw1', 'remember-pw2');
+    if not coalesce((r->>'ok')::boolean, false) or public.admin_actor(k2, 'any') is not null then fails := fails || ' [61j password change keeps remembered session ' || r || ']'; end if;
+  end;
+
+  if fails = '' then raise exception 'PASS 全部 61 組測試通過'; else raise exception 'FAIL%', fails; end if;
 end $$;

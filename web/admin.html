@@ -218,8 +218,15 @@ async function lineCall(action) { const res = await fetch(LINE_FN, { method: 'PO
 const KEY = 'sb_publishable_ZQtUdhkpsPV_XhIkI1K05A_mDaLNsQQ';
 const root = document.getElementById('root'), overlay = document.getElementById('overlay');
 const S = { token: null, user: null, ov: null, flash: null, cache: {}, sel: new Set(), filter: {}, detail: null, confirm: null, timers: [] };
+// 登入憑證：這個分頁用 sessionStorage；勾「在這台裝置保持登入」時另存 localStorage（關掉分頁、重開瀏覽器也還在，30 天沒用才失效）
+// 兩種儲存各自 try：一邊在隱私模式丟錯時，另一邊照樣寫入或清掉
+const keptToken = () => { try { return localStorage.getItem('payroll_admin_token_keep'); } catch (e) { return null; } };
 try { S.token = sessionStorage.getItem('payroll_admin_token'); } catch (e) {}
-function saveToken(t) { S.token = t; if (!t) S.imp = null; try { t ? sessionStorage.setItem('payroll_admin_token', t) : sessionStorage.removeItem('payroll_admin_token'); } catch (e) {} }
+if (!S.token) S.token = keptToken();
+function saveToken(t, keep) { S.token = t; if (!t) S.imp = null;
+  if (!t || keep === false) { try { localStorage.removeItem('payroll_admin_token_keep'); } catch (e) {} }
+  else if (keep === true) { try { localStorage.setItem('payroll_admin_token_keep', t); } catch (e) {} }
+  try { t ? sessionStorage.setItem('payroll_admin_token', t) : sessionStorage.removeItem('payroll_admin_token'); } catch (e) {} }
 
 const NO_TOKEN = ['admin_setup', 'admin_login'];
 // 和資料庫一樣以字元（而非 UTF-16 碼元）計算長度
@@ -266,24 +273,40 @@ function viewAuth(mode, message) {
       ${setup ? '<label for="code" style="margin-top:0">設定碼</label><input id="code" type="text" autocomplete="off" required>' : ''}
       <label for="u" ${setup ? '' : 'style="margin-top:0"'}>帳號</label><input id="u" type="text" autocomplete="username" autocapitalize="none" required>
       <label for="p">密碼${setup ? '（至少 8 個字）' : ''}</label><input id="p" type="password" autocomplete="${setup ? 'new-password' : 'current-password'}" required>
+      ${setup ? '' : '<label style="display:flex;gap:8px;align-items:flex-start;color:var(--ink);margin-top:14px;line-height:1.6"><input type="checkbox" id="keep" checked style="margin-top:4px"> <span>在這台裝置保持登入 30 天（有在用會自動延長）。借用別人的電腦或手機請取消勾選。</span></label>'}
       <div id="m" style="margin-top:12px">${message ? '<div class="msg warn">' + esc(message) + '</div>' : ''}</div>
       <button class="btn block">${setup ? '建立管理員' : '登入'}</button>
     </form>
     <button class="link" id="sw" style="margin-top:10px">${setup ? '已經有帳號，回到登入' : '第一次使用？用設定碼建立管理員'}</button></div>`;
   $('sw').onclick = () => viewAuth(setup ? 'login' : 'setup');
   $('f').onsubmit = async e => {
-    e.preventDefault(); const m = $('m'); m.innerHTML = '';
+    e.preventDefault(); const m = $('m'), btn = $('f').querySelector('button.btn');
+    // 自動填入密碼有時會連送好幾次：送出中先擋住
+    if (btn.disabled) return; m.innerHTML = '';
+    const keep = !!($('keep') && $('keep').checked);
     const u = $('u').value, p = $('p').value;
     if (setup && pwShort(p)) { m.innerHTML = '<div class="msg err">密碼至少要 8 個字。</div>'; return; }
+    btn.disabled = true;
     try {
       if (setup) {
         const r = await rpc('admin_setup', { p_code: $('code').value, p_username: u, p_password: p });
         if (!r.ok) { m.innerHTML = '<div class="msg err">' + ({ bad_code: '設定碼不正確、已用過或已過期。', bad_username: '帳號請用 3 個字以上的英數字或 Email。', too_short: '密碼至少要 8 個字。', taken: '這個帳號已經存在。' }[r.error] || '建立失敗') + '</div>'; return; }
       }
       const r = await rpc('admin_login', { p_username: u, p_password: p });
-      if (r.ok) { saveToken(r.token); S.user = r.username; S.ov = null; return route(); }
+      if (r.ok) {
+        saveToken(r.token, keep);
+        // 這台裝置存不進去（瀏覽器封鎖儲存）就不要在伺服器延長
+        if (keep && keptToken() !== r.token) { saveToken(r.token, false); flash('warn', '這個瀏覽器不允許保存登入，這次登入只在這個分頁有效、8 小時後要重新登入。'); }
+        else if (keep) {
+          let kr = null; try { kr = await rpc('admin_remember'); } catch (e2) {}
+          // 伺服器沒有延長成功：不要讓這台裝置以為會記住，這次只在這個分頁有效
+          if (!kr || !kr.ok) { saveToken(r.token, false); flash('warn', '保持登入沒有設定成功，這次登入只在這個分頁有效、8 小時後要重新登入。'); }
+        }
+        S.user = r.username; S.ov = null; return route();
+      }
       m.innerHTML = '<div class="msg err">' + (r.error === 'locked' ? '錯誤次數過多，請 ' + esc(r.retry_after_minutes) + ' 分鐘後再試。' : '帳號或密碼不正確。連續錯 5 次會鎖定 15 分鐘。') + '</div>';
     } catch (err) { if (err.message !== 'session') m.innerHTML = '<div class="msg err">' + esc(err.message) + '</div>'; }
+    finally { btn.disabled = false; }
   };
 }
 
@@ -338,7 +361,11 @@ function shell(section, html) {
     <main class="main" id="main">${S.flash ? '<div class="msg ' + S.flash.type + '">' + esc(S.flash.text) + '</div>' : ''}${html}</main><button class="btn backlist" id="backlist" type="button">← 返回名單</button></div>`;
   S.flash = null;
   $('backlist').onclick = backToList;
-  $('logout').onclick = async () => { try { await rpc('admin_logout'); } catch (e) {} saveToken(null); S.ov = null; viewAuth('login'); };
+  // 登出沒送到伺服器時，伺服器上的登入（保持登入最長 30 天）還有效：不清掉，請對方連上網路再按一次
+  $('logout').onclick = async () => {
+    let ok = false; try { const r = await rpc('admin_logout'); ok = !!(r && r.ok !== false); } catch (e) { if (e.message === 'session') return; }
+    if (!ok) { alert('沒有成功登出（連線失敗）。請確認網路後再按一次「登出」。'); return; }
+    saveToken(null); S.ov = null; viewAuth('login'); };
 }
 // 封存的活動只出現在「活動 › 已封存」；其他畫面（今日、班表、名冊、發放、徽章）都看不到
 async function loadOverview() { const r = await rpc('admin_overview'); r.allEvents = r.events || []; r.events = r.allEvents.filter(e => !e.archived_at); r.archived = r.allEvents.filter(e => e.archived_at); S.ov = r; S.user = r.username; return r; }
@@ -2593,7 +2620,10 @@ if (TAB_CH) TAB_CH.onmessage = ev => { if (ev.data === 'need-token' && S.token) 
       TAB_CH.addEventListener('message', h); TAB_CH.postMessage('need-token'); setTimeout(() => { TAB_CH.removeEventListener('message', h); res(null); }, 400); });
     if (t) saveToken(t);
   }
-  route();
+  // 保持登入的裝置：每次打開後台再延長 30 天
+  // 先延長再載入畫面，避免快到期時延長成功、畫面請求卻剛好逾時而把憑證清掉
+  if (S.token && S.token === keptToken()) { try { await rpc('admin_remember'); } catch (e) {} }
+  if (S.token) route(); else if (!document.querySelector('#f')) route();
 })();
 </script>
 </body>

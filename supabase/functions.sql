@@ -4279,6 +4279,24 @@ end $function$
 ;
 revoke all on function public.payroll_remember(text) from public;
 grant execute on function public.payroll_remember(text) to anon, authenticated, service_role;
+-- 後台保持登入 30 天（2026-12-11，admin_sessions.remember，見 migrations/20261211_admin_remember.sql）
+create or replace function public.admin_remember(p_token text) returns jsonb
+  language plpgsql security definer set search_path to ''
+as $function$
+declare v_actor text := public.admin_actor(p_token, 'any'); v_was boolean;
+begin
+  if v_actor is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
+  select remember into v_was from public.admin_sessions where token_hash = encode(extensions.digest(p_token, 'sha256'), 'hex');
+  update public.admin_sessions set remember = true, expires_at = greatest(expires_at, now() + interval '30 days')
+  where token_hash = encode(extensions.digest(p_token, 'sha256'), 'hex') and expires_at > now()
+    and (remember or created_at > now() - interval '5 minutes');
+  if not found then return jsonb_build_object('ok', false, 'error', 'not_allowed'); end if;
+  -- 只在第一次改成保持登入時記一筆（之後每次打開的延長不記）
+  if not v_was then insert into public.audit_log(actor, action, table_name) values (v_actor, 'admin_remember', 'admin_sessions'); end if;
+  return jsonb_build_object('ok', true);
+end $function$;
+revoke all on function public.admin_remember(text) from public;
+grant execute on function public.admin_remember(text) to anon, authenticated, service_role;
 
 CREATE OR REPLACE FUNCTION public.event_grace(p_event uuid)
  RETURNS integer
