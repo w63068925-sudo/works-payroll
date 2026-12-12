@@ -150,7 +150,7 @@ button.stat{font:inherit;color:inherit;text-align:left;cursor:pointer;border-bot
 button.stat:hover{background:var(--soft)}
 button.stat.sel{border-bottom-color:var(--ink)}
 .chips{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
-.ncfm{position:fixed;inset:0;background:rgba(20,20,20,.38);display:flex;align-items:center;justify-content:center;z-index:60;padding:16px}.ncfm-card{max-width:460px;width:100%;box-shadow:0 10px 30px rgba(0,0,0,.18)}
+.ncfm{position:fixed;inset:0;background:rgba(20,20,20,.38);display:flex;flex-direction:column;align-items:center;z-index:60;padding:16px;overflow-y:auto}.ncfm-card{max-width:460px;width:100%;margin:auto;box-shadow:0 10px 30px rgba(0,0,0,.18)}
 /* 手機：班次／方案等篩選列改成一行左右滑，避免長名稱斷成多行、標籤掉到下一行；表格裡的標籤可換行，不被切掉 */
 /* 手機：報名名單改成卡片——上排勾選、姓名、契約狀態，下排整列放班次標籤 */
 @media (max-width:640px){.applist thead{display:none}.applist,.applist tbody{display:block}
@@ -1007,6 +1007,7 @@ const stepAtt = {
         <div><label for="br">滿 4 小時休息（分，照常給薪）</label><input id="br" type="text" inputmode="numeric" value="${esc(cfg.default_break_minutes)}" style="width:150px"></div>
         ${can('event_pay') ? `<div><label for="ins">勞保月投保薪資</label><input id="ins" type="text" inputmode="numeric" value="${esc(Number(cfg.insured_salary))}" style="width:130px"></div>` : ''}
         <div><label for="grace">遲到寬限（分）</label><input id="grace" type="text" inputmode="numeric" value="${esc(cfg.late_grace_minutes == null ? '' : cfg.late_grace_minutes)}" placeholder="全站 ${esc(cfg.late_grace_default || '0')}" style="width:120px" title="表定上班後這幾分鐘內簽到算準時，工資從表定時間起算。空白＝用全站設定"></div>
+        <div><label for="egrace">早退緩衝（分）</label><input id="egrace" type="text" inputmode="numeric" value="${esc(cfg.early_grace_minutes == null ? '0' : cfg.early_grace_minutes)}" placeholder="0" style="width:120px" title="表定下班前這幾分鐘內簽退算準時，工資算到表定下班時間；更早簽退照實際時間算。0＝沒有緩衝"></div>
         <button class="btn ghost" id="cfgsave">儲存設定</button><span class="grow"></span>
         <button class="btn ghost" id="addatt">補登出勤</button>${can('event_pay') ? '<button class="btn" id="gen">依出勤產生薪資單</button>' : ''}</div></div>
       ${can('event_pay') ? staleBox() : ''}${splitWrap(`<p class="sub" style="margin-bottom:10px">共 ${c.att.length} 筆${open ? '，<b style="color:var(--warn)">' + open + ' 筆尚未簽退</b>，產生薪資單前請先補上下班時間' : ''}。點任一列可修改。</p>
@@ -1025,8 +1026,8 @@ const stepAtt = {
       const cfg0 = S.cache.settings || {};
       if (($('br').value !== String(cfg0.default_break_minutes == null ? '' : cfg0.default_break_minutes) || ($('hr') && $('hr').value !== String(cfg0.default_hourly_rate == null ? '' : cfg0.default_hourly_rate)))
           && !await contractNotify(confirmedCount(), '時薪與休息時間')) return;
-      const r = await rpc('admin_update_event', { p_id: e.id, p_patch: Object.assign({ default_break_minutes: $('br').value, late_grace_minutes: $('grace').value }, $('hr') ? { default_hourly_rate: $('hr').value, insured_salary: $('ins').value } : {}) });
-      flash(r.ok ? 'ok' : 'err', r.ok ? '設定已儲存。時薪與投保薪資在重新產生薪資單時套用。' : evErr(r, e, '儲存失敗，請確認時薪、休息分鐘、投保薪資都是數字，遲到寬限是 0–60 分鐘（或空白）。')); refreshEvent(e, 'att');
+      const r = await rpc('admin_update_event', { p_id: e.id, p_patch: Object.assign({ default_break_minutes: $('br').value, late_grace_minutes: $('grace').value, early_grace_minutes: $('egrace').value.trim() || '0' }, $('hr') ? { default_hourly_rate: $('hr').value, insured_salary: $('ins').value } : {}) });
+      flash(r.ok ? 'ok' : 'err', r.ok ? '設定已儲存。時薪與投保薪資在重新產生薪資單時套用。' : evErr(r, e, '儲存失敗，請確認時薪、休息分鐘、投保薪資都是數字，遲到寬限是 0–60 分鐘（或空白），早退緩衝是 0–60 分鐘。')); refreshEvent(e, 'att');
     };
     if ($('gen')) $('gen').onclick = async () => {
       const r = await rpc('admin_generate_payslips', { p_event: e.id });

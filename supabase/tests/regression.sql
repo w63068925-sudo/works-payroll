@@ -1621,5 +1621,76 @@ begin
     if not coalesce((r->>'ok')::boolean, false) or public.admin_actor(k2, 'any') is not null then fails := fails || ' [61j password change keeps remembered session ' || r || ']'; end if;
   end;
 
-  if fails = '' then raise exception 'PASS 全部 61 組測試通過'; else raise exception 'FAIL%', fails; end if;
+  -- 62. 早退緩衝：每場活動 0–60 分鐘，預設 0；緩衝內簽退工資算到表定下班，更早照實際；值在簽退當下存進出勤，之後改設定不影響；補登與後台第一次填下班用當下設定
+  declare e62 uuid; s62 uuid; p62 uuid; a62 uuid; t62 text := encode(extensions.gen_random_bytes(16), 'hex'); att62 public.attendance; d62 date := (now() at time zone 'Asia/Taipei')::date; id62 uuid;
+  begin
+    insert into public.events(employer_id, name, start_date, end_date) values (emp, '回歸62', d62 - 1, d62 + 1) returning id into e62;
+    if (public.admin_update_event(atok, e62, '{"early_grace_minutes":"61"}'))->>'error' is distinct from 'bad_value' then fails := fails || ' [62a bad value]'; end if;
+    if public.event_early_grace(e62) <> 0 or (public.admin_attendance_core(atok, e62))->'settings'->>'early_grace_minutes' is distinct from '0' then fails := fails || ' [62b default 0]'; end if;
+    r := public.admin_update_event(atok, e62, '{"early_grace_minutes":"10"}');
+    if (r->>'ok')::boolean is not true or public.event_early_grace(e62) <> 10 or (public.admin_attendance_core(atok, e62))->'settings'->>'early_grace_minutes' is distinct from '10' then fails := fails || ' [62c save ' || r::text || ']'; end if;
+    -- 計薪規則（直接算）
+    att62.sched_in := now() - interval '4 hours'; att62.sched_out := now(); att62.clock_in := att62.sched_in; att62.grace_minutes := 0;
+    att62.early_grace_minutes := 10; att62.clock_out := att62.sched_out - interval '5 minutes';
+    if public.att_pay_out(att62) <> att62.sched_out then fails := fails || ' [62d within buffer pays to sched]'; end if;
+    att62.clock_out := att62.sched_out - interval '10 minutes';
+    if public.att_pay_out(att62) <> att62.sched_out then fails := fails || ' [62e edge of buffer]'; end if;
+    att62.clock_out := att62.sched_out - interval '11 minutes';
+    if public.att_pay_out(att62) <> att62.clock_out then fails := fails || ' [62f before buffer pays actual]'; end if;
+    att62.early_grace_minutes := 0; att62.clock_out := att62.sched_out - interval '1 minute';
+    if public.att_pay_out(att62) <> att62.clock_out then fails := fails || ' [62g zero buffer unchanged]'; end if;
+    att62.early_grace_minutes := 10; att62.clock_out := att62.sched_out + interval '30 minutes';
+    if public.att_pay_out(att62) <> att62.sched_out then fails := fails || ' [62h overtime unchanged]'; end if;
+    -- 緩衝時段內才簽到：不補到表定下班
+    att62.clock_in := att62.sched_out - interval '8 minutes'; att62.clock_out := att62.sched_out - interval '3 minutes';
+    if public.att_pay_out(att62) <> att62.clock_out then fails := fails || ' [62o late arrival in buffer not extended]'; end if;
+    att62.clock_in := att62.sched_in;
+    -- 掃碼簽退：緩衝內提早簽退，不跳提醒、存下當下的緩衝值
+    insert into public.shifts(event_id, work_date, start_time, end_time, headcount) values (e62, d62, '00:00', '23:59', 2) returning id into s62;
+    insert into public.people(national_id, name, birth_date, profile_source) values ('Z999990620', '測試六二', '2000-01-01', 'test') returning id into p62;
+    insert into public.sessions(token_hash, person_id, expires_at) values (encode(extensions.digest(t62, 'sha256'), 'hex'), p62, now() + interval '1 hour');
+    insert into public.applications(event_id, person_id, status) values (e62, p62, 'active') returning id into a62;
+    insert into public.application_shifts(application_id, shift_id, status) values (a62, s62, 'accepted');
+    insert into public.checkin_tickets(ticket_hash, event_id, expires_at) values (encode(extensions.digest('regress-t62', 'sha256'), 'hex'), e62, now() + interval '10 minutes');
+    insert into public.attendance(person_id, event_id, work_date, clock_in, source, sched_in, sched_out) values (p62, e62, d62, now() - interval '2 hours', 'qr', now() - interval '2 hours', now() + interval '5 minutes') returning id into id62;
+    r := public.payroll_clock(t62, 'regress-t62', 'out');
+    select * into att62 from public.attendance where id = id62;
+    if (r->>'ok')::boolean is not true or att62.out_notice is not null or att62.early_grace_minutes <> 10 or public.att_pay_out(att62) <> att62.sched_out then fails := fails || ' [62i clock out within buffer ' || r::text || ']'; end if;
+    -- 之後改活動設定，已簽退的紀錄不受影響
+    perform public.admin_update_event(atok, e62, '{"early_grace_minutes":""}');
+    select * into att62 from public.attendance where id = id62;
+    if public.event_early_grace(e62) <> 0 or att62.early_grace_minutes <> 10 or public.att_pay_out(att62) <> att62.sched_out then fails := fails || ' [62j snapshot kept]'; end if;
+    -- 後台改已簽退紀錄的下班時間：保留簽退當下的值
+    r := public.admin_set_attendance(atok, id62, jsonb_build_object('clock_in', to_char(att62.clock_in at time zone 'Asia/Taipei', 'YYYY-MM-DD"T"HH24:MI'), 'clock_out', to_char((att62.sched_out - interval '8 minutes') at time zone 'Asia/Taipei', 'YYYY-MM-DD"T"HH24:MI'), 'break_minutes', 0));
+    if (r->>'ok')::boolean is not true or (select early_grace_minutes from public.attendance where id = id62) <> 10 then fails := fails || ' [62k admin edit keeps snapshot ' || r::text || ']'; end if;
+    -- 沒簽退、由後台第一次填下班：用當下的活動設定
+    perform public.admin_update_event(atok, e62, '{"early_grace_minutes":"7"}');
+    update public.attendance set clock_out = null, early_grace_minutes = 0 where id = id62;
+    select * into att62 from public.attendance where id = id62;
+    r := public.admin_set_attendance(atok, id62, jsonb_build_object('clock_in', to_char(att62.clock_in at time zone 'Asia/Taipei', 'YYYY-MM-DD"T"HH24:MI'), 'clock_out', to_char((att62.sched_out - interval '3 minutes') at time zone 'Asia/Taipei', 'YYYY-MM-DD"T"HH24:MI'), 'break_minutes', 0));
+    if (r->>'ok')::boolean is not true or (select early_grace_minutes from public.attendance where id = id62) <> 7 then fails := fails || ' [62l admin first clock out uses event ' || r::text || ']'; end if;
+    -- 補登：用當下的活動設定
+    insert into public.people(national_id, name, birth_date, profile_source) values ('Z999990621', '測試六二乙', '2000-01-01', 'test');
+    r := public.admin_add_attendance_times(atok, e62, 'Z999990621', d62, '10:00', '13:00');
+    if (r->>'ok')::boolean is not true or (select early_grace_minutes from public.attendance where id = (r->>'id')::uuid) <> 7 then fails := fails || ' [62m manual add ' || r::text || ']'; end if;
+    -- 輸入邊界：0、60 可以；負數、小數不行
+    -- （設定與讀取分開寫：同一個敘述裡讀不到剛改的值）
+    r := public.admin_update_event(atok, e62, '{"early_grace_minutes":"60"}');
+    if r->>'ok' is distinct from 'true' or public.event_early_grace(e62) <> 60 then fails := fails || ' [62p 60]'; end if;
+    if (public.admin_update_event(atok, e62, '{"early_grace_minutes":"-1"}'))->>'error' is distinct from 'bad_value'
+       or (public.admin_update_event(atok, e62, '{"early_grace_minutes":"5.5"}'))->>'error' is distinct from 'bad_value' then fails := fails || ' [62p reject]'; end if;
+    r := public.admin_update_event(atok, e62, '{"early_grace_minutes":"0"}');
+    if r->>'ok' is distinct from 'true' or public.event_early_grace(e62) <> 0 then fails := fails || ' [62p 0]'; end if;
+    -- 緩衝讓計薪跨過 4 小時：掃碼簽退帶休息，與 att_minutes 一致
+    perform public.admin_update_event(atok, e62, '{"early_grace_minutes":"10"}');
+    update public.events set default_break_minutes = 30 where id = e62;
+    insert into public.attendance(person_id, event_id, work_date, clock_in, source, sched_in, sched_out) values (p62, e62, d62 + 1, now() - interval '235 minutes', 'qr', now() - interval '235 minutes', now() + interval '5 minutes') returning id into id62;
+    update public.attendance set clock_out = clock_in + interval '1 minute' where person_id = p62 and work_date = d62;
+    r := public.payroll_clock(t62, 'regress-t62', 'out');
+    select * into att62 from public.attendance where id = id62;
+    if (r->>'ok')::boolean is not true or att62.break_minutes <> 30 or public.att_minutes(att62) <> 210 then fails := fails || ' [62q break threshold ' || r::text || ' ' || att62.break_minutes || ' ' || public.att_minutes(att62) || ']'; end if;
+    if has_function_privilege('anon', 'public.event_early_grace(uuid)', 'execute') or has_function_privilege('authenticated', 'public.event_early_grace(uuid)', 'execute') then fails := fails || ' [62n helper exposed]'; end if;
+  end;
+
+  if fails = '' then raise exception 'PASS 全部 62 組測試通過'; else raise exception 'FAIL%', fails; end if;
 end $$;

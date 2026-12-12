@@ -91,7 +91,8 @@ begin
   if v_actor is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
   return jsonb_build_object('ok', true,
     'settings', (select jsonb_build_object('default_break_minutes', default_break_minutes, 'default_hourly_rate', default_hourly_rate, 'insured_salary', insured_salary,
-        'late_grace_minutes', late_grace_minutes, 'late_grace_default', coalesce(public.setting('late_grace_minutes'), '0')) from public.events where id = p_event),
+        'late_grace_minutes', late_grace_minutes, 'late_grace_default', coalesce(public.setting('late_grace_minutes'), '0'),
+        'early_grace_minutes', coalesce(early_grace_minutes, 0)) from public.events where id = p_event),
     'default_break_minutes', (select default_break_minutes from public.events where id = p_event),
     'rows', coalesce((select jsonb_agg(jsonb_build_object('id', a.id, 'person_id', a.person_id, 'name', p.name, 'work_date', a.work_date,
       'clock_in', to_char(a.clock_in at time zone 'Asia/Taipei', 'YYYY-MM-DD"T"HH24:MI'),
@@ -1037,7 +1038,8 @@ begin
     early_approved_at = case when v_ik is distinct from 'early' then null else early_approved_at end,
     early_approved_by = case when v_ik is distinct from 'early' then null else early_approved_by end,
     ot_approved_at = case when v_ok is distinct from 'overtime' then null else ot_approved_at end,
-    ot_approved_by = case when v_ok is distinct from 'overtime' then null else ot_approved_by end
+    ot_approved_by = case when v_ok is distinct from 'overtime' then null else ot_approved_by end,
+    early_grace_minutes = case when a.clock_out is null and v_out is not null then public.event_early_grace(a.event_id) else early_grace_minutes end
   where id = p_id;
   insert into public.audit_log(actor, action, table_name, row_id, detail) values (v_actor, 'attendance_updated', 'attendance', p_id,
     p_patch || jsonb_build_object('before', jsonb_build_object('clock_in', a.clock_in, 'clock_out', a.clock_out, 'in_notice', a.in_notice, 'out_notice', a.out_notice,
@@ -1204,7 +1206,8 @@ begin
       default_hourly_rate = case when p_patch ? 'default_hourly_rate' then nullif(p_patch->>'default_hourly_rate','')::numeric else default_hourly_rate end,
       insured_salary = case when p_patch ? 'insured_salary' then coalesce(nullif(p_patch->>'insured_salary','')::numeric, 11100) else insured_salary end,
       pay_method = case when p_patch ? 'pay_method' then p_patch->>'pay_method' else pay_method end,
-      late_grace_minutes = case when p_patch ? 'late_grace_minutes' then nullif(btrim(coalesce(p_patch->>'late_grace_minutes','')),'')::int else late_grace_minutes end
+      late_grace_minutes = case when p_patch ? 'late_grace_minutes' then nullif(btrim(coalesce(p_patch->>'late_grace_minutes','')),'')::int else late_grace_minutes end,
+      early_grace_minutes = case when p_patch ? 'early_grace_minutes' then coalesce(nullif(btrim(coalesce(p_patch->>'early_grace_minutes','')),'')::int, 0) else early_grace_minutes end
     where id = p_id;
   exception when others then return jsonb_build_object('ok', false, 'error', 'bad_value'); end;
   if v_apply and (p_patch ? 'pay_date' or p_patch ? 'pay_within_days') then
@@ -1266,7 +1269,12 @@ CREATE OR REPLACE FUNCTION public.att_pay_out(a attendance)
  IMMUTABLE
  SET search_path TO ''
 AS $function$
-  select case when a.sched_out is not null and a.clock_out > a.sched_out and a.ot_approved_at is null then a.sched_out else a.clock_out end $function$
+  select case when a.sched_out is not null and a.clock_out > a.sched_out and a.ot_approved_at is null then a.sched_out
+    -- 早退緩衝內簽退：算準時，工資算到表定下班時間（2026-12-12）
+    -- 緩衝時段內才簽到的不補（避免只上幾分鐘卻算到表定下班）
+    when a.sched_out is not null and a.clock_out < a.sched_out and a.clock_out >= a.sched_out - make_interval(mins => a.early_grace_minutes)
+      and a.clock_in < a.sched_out - make_interval(mins => a.early_grace_minutes) then a.sched_out
+    else a.clock_out end $function$
 ;
 
 CREATE OR REPLACE FUNCTION public.checkin_make_code(p_event uuid, p_slot bigint)
@@ -1866,6 +1874,7 @@ CREATE OR REPLACE FUNCTION public.payroll_clock(p_token text, p_ticket text, p_a
 AS $function$
 declare v_pid uuid := public.payroll_session_person(p_token); e public.events; v_open public.attendance; v_today date := (now() at time zone 'Asia/Taipei')::date; v_mins int;
   v_s_in timestamptz; v_s_out timestamptz; v_kind text; v_n int; v_text text; v_now timestamptz := now(); v_pay_in timestamptz; v_pay_out timestamptz; v_n_in timestamptz; v_n_out timestamptz;
+  v_eg int; -- 早退緩衝：簽退時讀一次，計薪與存檔用同一個值
   v_next jsonb := '{}'; -- 隔天凌晨的班：蓋掉「今天已完成」，讓畫面可以簽到
 begin
   if v_pid is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
@@ -1952,11 +1961,16 @@ begin
       end if;
     end if;
     v_pay_in := public.att_pay_in(v_open);
-    v_pay_out := case when v_open.sched_out is not null and v_now > v_open.sched_out and v_open.ot_approved_at is null then v_open.sched_out else v_now end;
+    v_eg := public.event_early_grace(e.id);
+    v_pay_out := case when v_open.sched_out is not null and v_now > v_open.sched_out and v_open.ot_approved_at is null then v_open.sched_out
+      when v_open.sched_out is not null and v_now < v_open.sched_out and v_now >= v_open.sched_out - make_interval(mins => v_eg)
+        and v_open.clock_in < v_open.sched_out - make_interval(mins => v_eg) then v_open.sched_out
+      else v_now end;
     v_mins := greatest(floor(extract(epoch from v_pay_out - v_pay_in) / 60), 0);
     update public.attendance set clock_out = v_now,
       break_minutes = case when v_mins >= 240 then least(e.default_break_minutes, v_mins) else 0 end,
-      out_notice = v_kind, out_notice_minutes = v_n, out_notice_text = v_text, out_ack_at = case when v_kind is not null then v_now end
+      out_notice = v_kind, out_notice_minutes = v_n, out_notice_text = v_text, out_ack_at = case when v_kind is not null then v_now end,
+      early_grace_minutes = v_eg
     where id = v_open.id;
     insert into public.audit_log(actor, action, table_name, row_id, detail) values (v_pid::text, 'clock_out', 'events', e.id, case when v_kind is not null then jsonb_build_object('notice', v_kind, 'minutes', v_n) end);
   else
@@ -4311,6 +4325,17 @@ $function$
 -- 遲到寬限（2026-11-28）：app_settings.late_grace_minutes、events.late_grace_minutes、attendance.grace_minutes
 revoke all on function public.event_grace(uuid) from public, anon, authenticated;
 
+CREATE OR REPLACE FUNCTION public.event_early_grace(p_event uuid)
+ RETURNS integer
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+  select least(60, greatest(0, coalesce((select early_grace_minutes from public.events where id = p_event), 0))) $function$
+;
+-- 早退緩衝（2026-12-12）：events.early_grace_minutes（每場活動，預設 0）、attendance.early_grace_minutes（簽退當下的值）
+revoke all on function public.event_early_grace(uuid) from public, anon, authenticated;
+
 CREATE OR REPLACE FUNCTION public.admin_add_attendance_times(p_token text, p_event uuid, p_national_id text, p_date date, p_in text, p_out text)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -4335,7 +4360,7 @@ begin
     v_mins := floor(extract(epoch from v_out - v_in) / 60);
   end if;
   v_break := case when coalesce(v_mins, 0) >= 240 then least(coalesce(e.default_break_minutes, 0), v_mins) else 0 end;
-  update public.attendance set clock_in = v_in, clock_out = v_out, break_minutes = v_break, note = '管理員補登', grace_minutes = public.event_grace(p_event) where id = v_id;
+  update public.attendance set clock_in = v_in, clock_out = v_out, break_minutes = v_break, note = '管理員補登', grace_minutes = public.event_grace(p_event), early_grace_minutes = public.event_early_grace(p_event) where id = v_id;
   insert into public.audit_log(actor, action, table_name, row_id, detail) values (v_actor, 'attendance_updated', 'attendance', v_id,
     jsonb_build_object('clock_in', p_date || ' ' || p_in, 'clock_out', p_out, 'break_minutes', v_break, 'manual', true));
   return jsonb_build_object('ok', true, 'id', v_id, 'break_minutes', v_break);
