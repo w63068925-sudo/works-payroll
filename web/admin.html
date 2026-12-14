@@ -1008,6 +1008,7 @@ const stepAtt = {
         ${can('event_pay') ? `<div><label for="ins">勞保月投保薪資</label><input id="ins" type="text" inputmode="numeric" value="${esc(Number(cfg.insured_salary))}" style="width:130px"></div>` : ''}
         <div><label for="grace">遲到寬限（分）</label><input id="grace" type="text" inputmode="numeric" value="${esc(cfg.late_grace_minutes == null ? '' : cfg.late_grace_minutes)}" placeholder="全站 ${esc(cfg.late_grace_default || '0')}" style="width:120px" title="表定上班後這幾分鐘內簽到算準時，工資從表定時間起算。空白＝用全站設定"></div>
         <div><label for="egrace">早退緩衝（分）</label><input id="egrace" type="text" inputmode="numeric" value="${esc(cfg.early_grace_minutes == null ? '0' : cfg.early_grace_minutes)}" placeholder="0" style="width:120px" title="表定下班前這幾分鐘內簽退算準時，工資算到表定下班時間；更早簽退照實際時間算。0＝沒有緩衝"></div>
+        <div><label for="otgrace">加班門檻（分）</label><input id="otgrace" type="text" inputmode="numeric" value="${esc(cfg.ot_grace_minutes == null ? '0' : cfg.ot_grace_minutes)}" placeholder="0" style="width:120px" title="以完整分鐘計算：設 15 時，超過表定下班滿 16 分鐘才標記「待核准」；不到的不標記，工資照樣算到表定下班。設 0 時，超過滿 1 分鐘就標記。未核准的延長時間不計薪"></div>
         <button class="btn ghost" id="cfgsave">儲存設定</button><span class="grow"></span>
         <button class="btn ghost" id="addatt">補登出勤</button>${can('event_pay') ? '<button class="btn" id="gen">依出勤產生薪資單</button>' : ''}</div></div>
       ${can('event_pay') ? staleBox() : ''}${splitWrap(`<p class="sub" style="margin-bottom:10px">共 ${c.att.length} 筆${open ? '，<b style="color:var(--warn)">' + open + ' 筆尚未簽退</b>，產生薪資單前請先補上下班時間' : ''}。點任一列可修改。</p>
@@ -1024,10 +1025,11 @@ const stepAtt = {
     $('addatt').onclick = () => openDetail('addatt', 'new', e);
     $('cfgsave').onclick = async () => {
       const cfg0 = S.cache.settings || {};
-      if (($('br').value !== String(cfg0.default_break_minutes == null ? '' : cfg0.default_break_minutes) || ($('hr') && $('hr').value !== String(cfg0.default_hourly_rate == null ? '' : cfg0.default_hourly_rate)))
-          && !await contractNotify(confirmedCount(), '時薪與休息時間')) return;
-      const r = await rpc('admin_update_event', { p_id: e.id, p_patch: Object.assign({ default_break_minutes: $('br').value, late_grace_minutes: $('grace').value, early_grace_minutes: $('egrace').value.trim() || '0' }, $('hr') ? { default_hourly_rate: $('hr').value, insured_salary: $('ins').value } : {}) });
-      flash(r.ok ? 'ok' : 'err', r.ok ? '設定已儲存。時薪與投保薪資在重新產生薪資單時套用。' : evErr(r, e, '儲存失敗，請確認時薪、休息分鐘、投保薪資都是數字，遲到寬限是 0–60 分鐘（或空白），早退緩衝是 0–60 分鐘。')); refreshEvent(e, 'att');
+      // 休息時間已不寫進勞動契約（2026-12-14），只有時薪會改到契約內容
+      if ($('hr') && $('hr').value !== String(cfg0.default_hourly_rate == null ? '' : cfg0.default_hourly_rate)
+          && !await contractNotify(confirmedCount(), '時薪')) return;
+      const r = await rpc('admin_update_event', { p_id: e.id, p_patch: Object.assign({ default_break_minutes: $('br').value, late_grace_minutes: $('grace').value, early_grace_minutes: $('egrace').value.trim() || '0', ot_grace_minutes: $('otgrace').value.trim() || '0' }, $('hr') ? { default_hourly_rate: $('hr').value, insured_salary: $('ins').value } : {}) });
+      flash(r.ok ? 'ok' : 'err', r.ok ? '設定已儲存。時薪與投保薪資在重新產生薪資單時套用。' : evErr(r, e, '儲存失敗，請確認時薪、休息分鐘、投保薪資都是數字，遲到寬限是 0–60 分鐘（或空白），早退緩衝與加班門檻是 0–60 分鐘。')); refreshEvent(e, 'att');
     };
     if ($('gen')) $('gen').onclick = async () => {
       const r = await rpc('admin_generate_payslips', { p_event: e.id });

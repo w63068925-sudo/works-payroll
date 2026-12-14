@@ -1692,5 +1692,95 @@ begin
     if has_function_privilege('anon', 'public.event_early_grace(uuid)', 'execute') or has_function_privilege('authenticated', 'public.event_early_grace(uuid)', 'execute') then fails := fails || ' [62n helper exposed]'; end if;
   end;
 
-  if fails = '' then raise exception 'PASS 全部 62 組測試通過'; else raise exception 'FAIL%', fails; end if;
+  -- 63. 加班門檻：每場活動 0–60 分鐘，預設 0；超過表定下班不到門檻不提示、不標記，工資照樣算到表定下班；後台不顯示門檻內未核准的舊標記。
+  --     契約第三條不再寫休息時間；依上一版模板（v4）確認或報名同意的契約仍有效
+  declare e63 uuid; s63 uuid; p63 uuid; a63 uuid; t63 text := encode(extensions.gen_random_bytes(16), 'hex'); d63 date := (now() at time zone 'Asia/Taipei')::date; id63 uuid; r63 jsonb; att63 public.attendance;
+    txt4 text; txtn text;
+  begin
+    insert into public.events(employer_id, name, start_date, end_date, default_break_minutes) values (emp, '回歸63', d63 - 1, d63 + 1, 30) returning id into e63;
+    if (public.admin_update_event(atok, e63, '{"ot_grace_minutes":"61"}'))->>'error' is distinct from 'bad_value' then fails := fails || ' [63a bad value]'; end if;
+    if public.event_ot_grace(e63) <> 0 or (public.admin_attendance_core(atok, e63))->'settings'->>'ot_grace_minutes' is distinct from '0' then fails := fails || ' [63a default 0]'; end if;
+    insert into public.shifts(event_id, work_date, start_time, end_time, headcount) values (e63, d63, '00:00', '23:59', 2) returning id into s63;
+    insert into public.people(national_id, name, birth_date, profile_source) values ('Z999990630', '測試六三', '2000-01-01', 'test') returning id into p63;
+    insert into public.sessions(token_hash, person_id, expires_at) values (encode(extensions.digest(t63, 'sha256'), 'hex'), p63, now() + interval '1 hour');
+    insert into public.applications(event_id, person_id, status) values (e63, p63, 'active') returning id into a63;
+    insert into public.application_shifts(application_id, shift_id, status) values (a63, s63, 'accepted');
+    insert into public.checkin_tickets(ticket_hash, event_id, expires_at) values (encode(extensions.digest('regress-t63', 'sha256'), 'hex'), e63, now() + interval '10 minutes');
+    -- 門檻 0：超過 2 分鐘照舊要確認並標記
+    insert into public.attendance(person_id, event_id, work_date, clock_in, source, sched_in, sched_out) values (p63, e63, d63, now() - interval '2 hours', 'qr', now() - interval '2 hours', now() - interval '2 minutes') returning id into id63;
+    r63 := public.payroll_clock(t63, 'regress-t63', 'out');
+    if r63->>'error' is distinct from 'need_ack' or r63->'notice'->>'kind' is distinct from 'overtime' then fails := fails || ' [63b zero threshold unchanged ' || r63::text || ']'; end if;
+    -- 門檻 15：超過 5 分鐘直接簽退，不標記，工資算到表定下班
+    r63 := public.admin_update_event(atok, e63, '{"ot_grace_minutes":"15"}');
+    if r63->>'ok' is distinct from 'true' or public.event_ot_grace(e63) <> 15 then fails := fails || ' [63c save ' || r63::text || ']'; end if;
+    update public.attendance set sched_out = now() - interval '5 minutes' where id = id63;
+    r63 := public.payroll_clock(t63, 'regress-t63', 'out');
+    select * into att63 from public.attendance where id = id63;
+    if (r63->>'ok')::boolean is not true or att63.clock_out is null or att63.out_notice is not null or public.att_pay_out(att63) <> att63.sched_out then fails := fails || ' [63d within threshold ' || r63::text || ']'; end if;
+    -- 簽到不到 30 分鐘、在門檻內簽退：仍要確認是不是重複掃碼
+    update public.attendance set clock_out = null, clock_in = now() - interval '10 minutes', sched_out = now() - interval '5 minutes', out_notice = null where id = id63;
+    r63 := public.payroll_clock(t63, 'regress-t63', 'out');
+    if r63->>'error' is distinct from 'need_ack' or r63->'notice'->>'kind' is distinct from 'quick_out' then fails := fails || ' [63d2 quick out within threshold ' || r63::text || ']'; end if;
+    -- 超過門檻（20 分鐘）照舊要確認並標記
+    delete from public.attendance where id = id63;
+    insert into public.attendance(person_id, event_id, work_date, clock_in, source, sched_in, sched_out) values (p63, e63, d63, now() - interval '2 hours', 'qr', now() - interval '2 hours', now() - interval '20 minutes') returning id into id63;
+    r63 := public.payroll_clock(t63, 'regress-t63', 'out');
+    if r63->>'error' is distinct from 'need_ack' or r63->'notice'->>'kind' is distinct from 'overtime' then fails := fails || ' [63e over threshold ' || r63::text || ']'; end if;
+    r63 := public.payroll_clock(t63, 'regress-t63', 'out', true);
+    select * into att63 from public.attendance where id = id63;
+    if att63.out_notice is distinct from 'overtime' or att63.out_notice_minutes < 19 or public.att_pay_out(att63) <> att63.sched_out then fails := fails || ' [63e flagged ' || r63::text || ']'; end if;
+    -- 後台修改下班時間：門檻內不標記、超過門檻標記（剛好 15 分不標、16 分標）
+    update public.attendance set sched_out = date_trunc('minute', sched_out) where id = id63;
+    select * into att63 from public.attendance where id = id63;
+    r63 := public.admin_set_attendance(atok, id63, jsonb_build_object('clock_in', to_char(att63.clock_in at time zone 'Asia/Taipei', 'YYYY-MM-DD"T"HH24:MI'), 'clock_out', to_char((att63.sched_out + interval '15 minutes') at time zone 'Asia/Taipei', 'YYYY-MM-DD"T"HH24:MI'), 'break_minutes', 0));
+    if (r63->>'ok')::boolean is not true or (select out_notice from public.attendance where id = id63) is not null then fails := fails || ' [63f admin within ' || r63::text || ']'; end if;
+    r63 := public.admin_set_attendance(atok, id63, jsonb_build_object('clock_in', to_char(att63.clock_in at time zone 'Asia/Taipei', 'YYYY-MM-DD"T"HH24:MI'), 'clock_out', to_char((att63.sched_out + interval '16 minutes') at time zone 'Asia/Taipei', 'YYYY-MM-DD"T"HH24:MI'), 'break_minutes', 0));
+    if (r63->>'ok')::boolean is not true or (select out_notice from public.attendance where id = id63) is distinct from 'overtime' then fails := fails || ' [63f admin over ' || r63::text || ']'; end if;
+    -- 後台列表：門檻內未核准的舊標記不顯示；已核准的、超過門檻的照樣顯示
+    update public.attendance set out_notice = 'overtime', out_notice_minutes = 3, out_notice_text = 'x', ot_approved_at = null where id = id63;
+    r63 := (public.admin_attendance_core(atok, e63))->'rows'->0;
+    if r63->>'out_notice' is not null or r63->>'out_notice_text' is not null then fails := fails || ' [63g old small notice shown ' || r63::text || ']'; end if;
+    update public.attendance set ot_approved_at = now(), ot_approved_by = 'regress' where id = id63;
+    if (public.admin_attendance_core(atok, e63))->'rows'->0->>'out_notice' is distinct from 'overtime' then fails := fails || ' [63g approved hidden]'; end if;
+    update public.attendance set ot_approved_at = null, ot_approved_by = null, out_notice_minutes = 20 where id = id63;
+    if (public.admin_attendance_core(atok, e63))->'rows'->0->>'out_notice' is distinct from 'overtime' then fails := fails || ' [63g over threshold hidden]'; end if;
+    -- 契約：新版沒有休息那一句，上一版有；改休息分鐘不改契約內容
+    txtn := public.payroll_contract_text(a63); txt4 := public.payroll_contract_text_v4(a63);
+    if txtn is null or txtn like '%安排休息%' or txt4 not like '%安排休息%' or replace(txt4, '　每日連續工作逾 4 小時，於現場安排休息 30 分鐘，休息時間不計入工時。' || E'\n', '') <> txtn then fails := fails || ' [63h template]'; end if;
+    update public.events set default_break_minutes = 45 where id = e63;
+    if public.payroll_contract_text(a63) <> txtn then fails := fails || ' [63h break changes contract]'; end if;
+    update public.events set default_break_minutes = 30 where id = e63;
+    -- 依上一版確認的契約，重新檢查後仍有效
+    update public.applications set contract_accepted_at = now(), contract_text = txt4 where id = a63;
+    insert into public.contract_history(application_id, text, text_hash, accepted_at) values (a63, txt4, md5(txt4), now());
+    perform public.contract_recheck_app(a63);
+    if (select contract_accepted_at from public.applications where id = a63) is null then fails := fails || ' [63i v4 accepted voided]'; end if;
+    -- 之後改休息分鐘數：依上一版（寫 30 分鐘）確認的契約仍有效，內容不變
+    update public.events set default_break_minutes = 45 where id = e63;
+    perform public.contract_recheck_app(a63);
+    if (select contract_accepted_at from public.applications where id = a63) is null or (select contract_text from public.applications where id = a63) <> txt4 then fails := fails || ' [63m v4 voided by break change]'; end if;
+    -- 真的改了契約內容（地點）：上一版確認的契約失效
+    update public.events set location = '回歸63新地點' where id = e63;
+    perform public.contract_recheck_app(a63);
+    if (select contract_accepted_at from public.applications where id = a63) is not null then fails := fails || ' [63m material change kept]'; end if;
+    update public.events set location = null, default_break_minutes = 30 where id = e63;
+    -- 報名時同意的是上一版：自動生效，存當時同意的內容
+    update public.contract_history set superseded_at = now() where application_id = a63;
+    -- 報名後才改休息分鐘數，錄取內容不變：仍自動生效，存報名當時（30 分鐘）的內容
+    update public.events set default_break_minutes = 50 where id = e63;
+    update public.applications set contract_accepted_at = null, contract_text = null, apply_contract_hash = md5(txt4), apply_contract_at = now() where id = a63;
+    perform public.contract_recheck_app(a63);
+    if (select contract_accepted_at from public.applications where id = a63) is null or left((select contract_text from public.applications where id = a63), length(txt4)) is distinct from txt4 then fails := fails || ' [63j apply with v4]'; end if;
+    update public.events set default_break_minutes = 30 where id = e63;
+    -- 報名時同意的內容兩版都不符：不自動生效
+    update public.contract_history set superseded_at = now() where application_id = a63;
+    update public.applications set contract_accepted_at = null, contract_text = null, apply_contract_hash = md5('other') where id = a63;
+    perform public.contract_recheck_app(a63);
+    if (select contract_accepted_at from public.applications where id = a63) is not null then fails := fails || ' [63k mismatch accepted]'; end if;
+    if has_function_privilege('anon', 'public.event_ot_grace(uuid)', 'execute') or has_function_privilege('authenticated', 'public.event_ot_grace(uuid)', 'execute')
+       or has_function_privilege('anon', 'public.payroll_contract_text_v4(uuid)', 'execute') or has_function_privilege('anon', 'public.payroll_contract_text_for_v4(uuid, uuid, uuid[])', 'execute')
+       or has_function_privilege('anon', 'public.contract_v4_match(text, text)', 'execute') or has_function_privilege('authenticated', 'public.contract_v4_match(text, text)', 'execute') then fails := fails || ' [63l helper exposed]'; end if;
+  end;
+
+  if fails = '' then raise exception 'PASS 全部 63 組測試通過'; else raise exception 'FAIL%', fails; end if;
 end $$;

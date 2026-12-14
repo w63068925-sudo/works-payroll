@@ -273,3 +273,7 @@
   Codex（Zook Waifdance，gpt-6-luna，xhigh，約 20k token）：補登出勤休息門檻未用緩衝——不改，補登紀錄沒有表定下班，緩衝不會生效，後台修改的休息分鐘由管理員自填。已補測試：緩衝讓計薪跨過 4 小時時休息分鐘與 att_minutes 一致、輸入 0／60／負數／小數。不補：表定下班為空、跨夜（同一套時間比較，程式審查確認）。Gemini 額度用完未跑。
   上線（2026-12-12，Sean 事先同意「審查完沒問題就直接上線」）：套用 migration early_grace，確認 7 個函式與 functions.sql 一致，正式庫再跑第 43、62 組 PASS 並回滾（第 62 組設定與讀取寫在同一敘述會讀到舊值，測試已分開寫）。
   上線確認：GitHub Pages 已提供新版（admin.html 有早退緩衝欄位、devlog 有 v1.69）。
+- 2026-12-14 v1.70 加班門檻與契約刪除休息條文（Sean 要求）：events.ot_grace_minutes（not null default 0，check 0–60）、event_ot_grace()（revoke anon／authenticated）。payroll_clock 與 admin_set_attendance 超過表定下班滿「門檻＋1」分才標記超時（掃碼簽退才提示確認），計薪不變；admin_attendance_core 不顯示門檻內未核准的舊超時標記，settings 回傳門檻；admin_update_event 存門檻。契約：payroll_contract_text_for 第三條刪掉休息那一句，上一版保留為 payroll_contract_text_for_v4／payroll_contract_text_v4；新增 contract_v4_match(新版全文, 雜湊)（補回 30–240 分的休息句逐一比對），contract_recheck_app 已確認與報名同意兩條路徑都認上一版。後台出勤設定加「加班門檻（分）」，改休息分鐘不再跳契約重新確認提示。migration 20261214_ot_grace（附 rollback）。regression 第 63 組。Gemini 額度用完（agy 429）。
+  Codex（Zook Waifdance，gpt-6.3-astra，medium，約 19k token）：已修依上一版確認的契約在改休息分鐘後被判失效（v4 用的是當下休息值）、報名同意上一版後改休息不能自動生效、列表在超時分鐘為 NULL 時被當 0 隱藏、門檻說明文字改寫成完整分鐘；補測試 63m（改休息仍有效、改地點失效）、63j 報名後改休息。
+  Sonnet 子代理：同樣找到改休息分鐘讓上一版契約失效（已修）；已修簽到不到 30 分鐘又在門檻內簽退時少了重複掃碼確認（63d2）；63j 改用 left() 比對。不改：門檻不存進出勤紀錄（只影響標記與提示、不影響計薪，調低門檻後門檻內舊紀錄沒有核准按鈕，要核准可先改下班時間）。
+  測試：正式庫回滾試跑 migration＋第 40、43、56、62、63 組 PASS（修正前後各一次）。手機版面自動檢查本機沒有 chrome-headless-shell（快取被清），一般 Chrome 最小寬度 500 無法量測；新增欄位在會換行的 .row 內、寬 120px。

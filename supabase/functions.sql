@@ -86,13 +86,13 @@ CREATE OR REPLACE FUNCTION public.admin_attendance_core(p_token text, p_event uu
  STABLE SECURITY DEFINER
  SET search_path TO ''
 AS $function$
-declare v_actor text := public.admin_actor(p_token, 'events|today');
+declare v_actor text := public.admin_actor(p_token, 'events|today'); v_og int := public.event_ot_grace(p_event);
 begin
   if v_actor is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
   return jsonb_build_object('ok', true,
     'settings', (select jsonb_build_object('default_break_minutes', default_break_minutes, 'default_hourly_rate', default_hourly_rate, 'insured_salary', insured_salary,
         'late_grace_minutes', late_grace_minutes, 'late_grace_default', coalesce(public.setting('late_grace_minutes'), '0'),
-        'early_grace_minutes', coalesce(early_grace_minutes, 0)) from public.events where id = p_event),
+        'early_grace_minutes', coalesce(early_grace_minutes, 0), 'ot_grace_minutes', coalesce(ot_grace_minutes, 0)) from public.events where id = p_event),
     'default_break_minutes', (select default_break_minutes from public.events where id = p_event),
     'rows', coalesce((select jsonb_agg(jsonb_build_object('id', a.id, 'person_id', a.person_id, 'name', p.name, 'work_date', a.work_date,
       'clock_in', to_char(a.clock_in at time zone 'Asia/Taipei', 'YYYY-MM-DD"T"HH24:MI'),
@@ -100,7 +100,10 @@ begin
       'break_minutes', a.break_minutes, 'source', a.source, 'scheduled_text', a.scheduled_text, 'note', a.note,
       'sched_in', to_char(a.sched_in at time zone 'Asia/Taipei', 'YYYY-MM-DD"T"HH24:MI'), 'sched_out', to_char(a.sched_out at time zone 'Asia/Taipei', 'YYYY-MM-DD"T"HH24:MI'),
       'in_notice', a.in_notice, 'in_notice_minutes', a.in_notice_minutes, 'in_notice_text', a.in_notice_text,
-      'out_notice', a.out_notice, 'out_notice_minutes', a.out_notice_minutes, 'out_notice_text', a.out_notice_text,
+      -- 加班門檻內的超時（未核准）不顯示：工資本來就算到表定下班，不需要核准（2026-12-14）
+      'out_notice', case when a.out_notice = 'overtime' and a.ot_approved_at is null and a.out_notice_minutes <= v_og then null else a.out_notice end,
+      'out_notice_minutes', case when a.out_notice = 'overtime' and a.ot_approved_at is null and a.out_notice_minutes <= v_og then null else a.out_notice_minutes end,
+      'out_notice_text', case when a.out_notice = 'overtime' and a.ot_approved_at is null and a.out_notice_minutes <= v_og then null else a.out_notice_text end,
       'early_approved', a.early_approved_at is not null, 'ot_approved', a.ot_approved_at is not null,
       'minutes', public.att_minutes(a),
       'holiday', (select h.name from public.holidays h where h.day = a.work_date),
@@ -1027,7 +1030,8 @@ begin
   v_ok := a.out_notice; v_out_n := a.out_notice_minutes;
   if a.clock_out is distinct from v_out then
     v_ok := null; v_out_n := null;
-    if v_out is not null and a.sched_out is not null and v_out >= a.sched_out + interval '1 minute' then
+    -- 超過表定下班不到「加班門檻」分鐘不標記（工資照樣算到表定下班）
+    if v_out is not null and a.sched_out is not null and v_out >= a.sched_out + make_interval(mins => public.event_ot_grace(a.event_id) + 1) then
       v_ok := 'overtime'; v_out_n := floor(extract(epoch from v_out - a.sched_out) / 60);
     end if;
   end if;
@@ -1207,7 +1211,8 @@ begin
       insured_salary = case when p_patch ? 'insured_salary' then coalesce(nullif(p_patch->>'insured_salary','')::numeric, 11100) else insured_salary end,
       pay_method = case when p_patch ? 'pay_method' then p_patch->>'pay_method' else pay_method end,
       late_grace_minutes = case when p_patch ? 'late_grace_minutes' then nullif(btrim(coalesce(p_patch->>'late_grace_minutes','')),'')::int else late_grace_minutes end,
-      early_grace_minutes = case when p_patch ? 'early_grace_minutes' then coalesce(nullif(btrim(coalesce(p_patch->>'early_grace_minutes','')),'')::int, 0) else early_grace_minutes end
+      early_grace_minutes = case when p_patch ? 'early_grace_minutes' then coalesce(nullif(btrim(coalesce(p_patch->>'early_grace_minutes','')),'')::int, 0) else early_grace_minutes end,
+      ot_grace_minutes = case when p_patch ? 'ot_grace_minutes' then coalesce(nullif(btrim(coalesce(p_patch->>'ot_grace_minutes','')),'')::int, 0) else ot_grace_minutes end
     where id = p_id;
   exception when others then return jsonb_build_object('ok', false, 'error', 'bad_value'); end;
   if v_apply and (p_patch ? 'pay_date' or p_patch ? 'pay_within_days') then
@@ -1326,6 +1331,8 @@ begin
     -- 已確認的內容與新版或舊版模板任一相符就仍有效（換模板本身不讓已確認的契約失效）
     if v_hash is null or (v_hash is distinct from md5(coalesce(public.payroll_contract_text(p_app), ''))
                           and v_hash is distinct from md5(coalesce(public.payroll_contract_text_v2(p_app), ''))
+                          and v_hash is distinct from md5(coalesce(public.payroll_contract_text_v4(p_app), ''))
+                          and public.contract_v4_match(public.payroll_contract_text(p_app), v_hash) is null
                           and v_hash is distinct from md5(coalesce(public.payroll_contract_text_v3(p_app), ''))
                           and v_hash is distinct from md5(coalesce(public.payroll_contract_text_v1(p_app), ''))) then
       update public.applications set contract_accepted_at = null, contract_text = null, updated_at = now() where id = p_app;
@@ -1335,6 +1342,10 @@ begin
   -- 報名時已同意的契約：錄取的班次與內容和報名時一字不差就直接生效；不同（只錄取部分、名單制排班、活動資料改過）就要本人重新確認
   if a.contract_accepted_at is null and a.apply_contract_hash is not null then
     v_text := public.payroll_contract_text(p_app);
+    -- 報名時同意的是上一版模板（還有休息時間那一句，分鐘數是當時的設定）也算數，存當時同意的內容
+    if v_text is not null and md5(v_text) is distinct from a.apply_contract_hash then
+      v_text := public.contract_v4_match(v_text, a.apply_contract_hash);
+    end if;
     if v_text is not null and md5(v_text) = a.apply_contract_hash then
       update public.contract_history set superseded_at = now() where application_id = p_app and superseded_at is null;
       v_full := v_text || E'\n\n' || '乙方於 ' || to_char(a.apply_contract_at at time zone 'Asia/Taipei', 'YYYY/MM/DD HH24:MI') || ' 報名時以本人帳號登入系統線上確認同意。';
@@ -1875,6 +1886,7 @@ AS $function$
 declare v_pid uuid := public.payroll_session_person(p_token); e public.events; v_open public.attendance; v_today date := (now() at time zone 'Asia/Taipei')::date; v_mins int;
   v_s_in timestamptz; v_s_out timestamptz; v_kind text; v_n int; v_text text; v_now timestamptz := now(); v_pay_in timestamptz; v_pay_out timestamptz; v_n_in timestamptz; v_n_out timestamptz;
   v_eg int; -- 早退緩衝：簽退時讀一次，計薪與存檔用同一個值
+  v_og int; -- 加班門檻：重複掃碼判斷與超時提示用同一個值
   v_next jsonb := '{}'; -- 隔天凌晨的班：蓋掉「今天已完成」，讓畫面可以簽到
 begin
   if v_pid is null then return jsonb_build_object('ok', false, 'error', 'session'); end if;
@@ -1940,16 +1952,17 @@ begin
     insert into public.audit_log(actor, action, table_name, row_id, detail) values (v_pid::text, 'clock_in', 'events', e.id, case when v_kind is not null then jsonb_build_object('notice', v_kind, 'minutes', v_n) end);
   elsif p_action = 'out' then
     if v_open.id is null then return jsonb_build_object('ok', false, 'error', 'not_in', 'event', e.name) || public.checkin_state(v_pid, e.id); end if;
+    v_og := public.event_ot_grace(e.id);
     -- 剛簽到不到 30 分鐘就簽退：多半是重複掃碼，先請本人確認，避免上班馬上變下班、工時歸零
     if v_now < v_open.clock_in + interval '30 minutes' and not coalesce(p_ack, false)
-       and not (v_open.sched_out is not null and v_now >= v_open.sched_out + interval '1 minute') then
+       and not (v_open.sched_out is not null and v_now >= v_open.sched_out + make_interval(mins => v_og + 1)) then
       v_n := floor(extract(epoch from v_now - v_open.clock_in) / 60);
       return jsonb_build_object('ok', false, 'error', 'need_ack', 'event', e.name, 'notice', jsonb_build_object('kind', 'quick_out', 'minutes', v_n,
         'text', format('你在 %s 才簽到（%s 分鐘前）。如果剛才只是又掃了一次 QR 碼，請按「先不要」；確定簽退的話，今天的工時會結算到現在。',
           to_char(v_open.clock_in at time zone 'Asia/Taipei', 'HH24:MI'), v_n))) || public.checkin_state(v_pid, e.id);
     end if;
-    -- 超過表定下班：延長工時需主管核准才計薪
-    if v_open.sched_out is not null and v_now >= v_open.sched_out + interval '1 minute' then
+    -- 超過表定下班：延長工時需主管核准才計薪；超過不到「加班門檻」分鐘不提示、不標記，工資算到表定下班
+    if v_open.sched_out is not null and v_now >= v_open.sched_out + make_interval(mins => v_og + 1) then
       v_kind := 'overtime'; v_n := floor(extract(epoch from v_now - v_open.sched_out) / 60);
       v_text := format('表定下班時間為 %s，現在已超過 %s 分鐘。延長工時須經現場主管核准才計薪，未核准的部分工資計算到 %s。如果是主管要求你留下工作，請告訴主管在系統核准。',
         to_char(v_open.sched_out at time zone 'Asia/Taipei', 'HH24:MI'), v_n, to_char(v_open.sched_out at time zone 'Asia/Taipei', 'HH24:MI'));
@@ -2251,6 +2264,64 @@ begin
   into rates, roles
   from public.shifts s where s.id = any(p_shifts) and s.event_id = p_event;
   if roles is null then return null; end if;
+  -- 2026-12-14 起第三條不再寫休息時間（Sean 要求刪除）；上一版模板保留為 payroll_contract_text_for_v4，已確認的契約仍有效
+  -- 全部班次同一個時薪就寫在第四條；不同時薪時逐行列出
+  one_rate := cardinality(rates) = 1 and rates[1] is not null;
+  select string_agg(format('　%s（%s）%s–%s%s%s', to_char(s.work_date, 'YYYY/MM/DD'),
+      (array['日','一','二','三','四','五','六'])[extract(dow from s.work_date)::int + 1], to_char(s.start_time, 'HH24:MI'), to_char(s.end_time, 'HH24:MI'),
+      case when s.end_time <= s.start_time then '（翌日）' else '' end,
+      case when one_rate then '' else '　時薪 ' || coalesce(trim(to_char(coalesce(s.rate, e.default_hourly_rate), 'FM999999990.##')), '（未定）') || ' 元' end),
+      E'\n' order by s.work_date, s.start_time)
+  into lines
+  from public.shifts s where s.id = any(p_shifts) and s.event_id = p_event;
+  return '短期性僱用勞動契約' || E'\n\n'
+    || '僱用人：' || coalesce(em.legal_name, em.name) || '（下稱甲方）' || E'\n'
+    || coalesce('統一編號：' || nullif(btrim(em.tax_id), '') || E'\n', '')
+    || '受僱人：' || p.name || '（下稱乙方）' || E'\n'
+    || '身分證字號：' || public.payroll_mask_id(p.national_id) || E'\n\n'
+    || '一、工作地點：' || coalesce(nullif(btrim(e.location), ''), '依甲方通知之地點') || E'\n'
+    || '二、工作內容：乙方擔任「' || e.name || '」' || roles || '，從事活動現場相關工作，並遵守現場負責人之合理指揮。' || E'\n'
+    || '三、工作日期與時間：' || E'\n' || lines || E'\n'
+    || '四、工資：' || case when one_rate then '時薪 ' || trim(to_char(rates[1], 'FM999999990.##')) || ' 元，' else '依上列時薪，' end
+    || '甲方按乙方實際簽到退紀錄（記錄至分鐘）計算給付。延長工時、休息日及國定假日出勤，依勞動基準法第 24 條、第 39 條規定加給。工資不低於最低工資。' || E'\n'
+    || '五、發薪：甲方' || case when e.pay_date is not null then '於 ' || to_char(e.pay_date, 'YYYY/MM/DD') when e.pay_within_days is not null then '於活動結束後 ' || e.pay_within_days || ' 日內' else '於活動結束後依甲方通知之日期' end
+    || case when e.pay_method = 'cash' then '以現金當面發給乙方並由乙方簽收' else '將工資匯入乙方本人帳戶' end
+    || '，並於系統提供工資各項目計算方式明細，乙方可隨時查閱及列印。'
+    || case when e.pay_method = 'cash' then '' else '乙方帳戶如非系統「我的資料」頁所列免收手續費之銀行，每次跨行匯款手續費新臺幣 ' || public.transfer_fee_amount() || ' 元由乙方負擔，自當次工資中扣除。' end || E'\n'
+    || '六、保險與退休金：甲方依法為勞工投保勞工保險、就業保險及職業災害保險，乙方應自付之保費自工資中扣除；甲方並依勞工退休金條例提繳退休金。' || E'\n'
+    || '七、出勤紀錄：乙方應於現場以 QR 碼簽到、簽退。出勤紀錄依法保存五年，乙方得隨時申請副本。' || E'\n'
+    || '八、請假與異動：乙方如無法出勤，應儘速於排定日前通知甲方。甲方如需取消或變更排班，應事先通知乙方。' || E'\n'
+    || '九、契約期間：本契約為短期性職務代理人契約，自本契約效力僅於第三項所約定之期間，期滿自動終止。' || E'\n'
+    || '十、本契約未約定事項，依勞動基準法及相關法令辦理。';
+end $function$
+;
+
+CREATE OR REPLACE FUNCTION public.payroll_contract_text(p_app uuid)
+ RETURNS text
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+  select public.payroll_contract_text_for(a.event_id, a.person_id, array(select x.shift_id from public.application_shifts x where x.application_id = a.id and x.status = 'accepted'))
+  from public.applications a where a.id = p_app
+$function$
+;
+
+CREATE OR REPLACE FUNCTION public.payroll_contract_text_for_v4(p_event uuid, p_person uuid, p_shifts uuid[])
+ RETURNS text
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+declare a public.applications; e public.events; em public.employers; p public.people; lines text; roles text; rates numeric[]; one_rate boolean;
+begin
+  select * into e from public.events where id = p_event;
+  select * into em from public.employers where id = e.employer_id;
+  select * into p from public.people where id = p_person;
+  select array_agg(distinct coalesce(s.rate, e.default_hourly_rate)), string_agg(distinct coalesce(s.role, '活動人員'), '、')
+  into rates, roles
+  from public.shifts s where s.id = any(p_shifts) and s.event_id = p_event;
+  if roles is null then return null; end if;
   -- 全部班次同一個時薪就寫在第四條；不同時薪時逐行列出
   one_rate := cardinality(rates) = 1 and rates[1] is not null;
   select string_agg(format('　%s（%s）%s–%s%s%s', to_char(s.work_date, 'YYYY/MM/DD'),
@@ -2283,16 +2354,39 @@ begin
 end $function$
 ;
 
-CREATE OR REPLACE FUNCTION public.payroll_contract_text(p_app uuid)
+CREATE OR REPLACE FUNCTION public.payroll_contract_text_v4(p_app uuid)
  RETURNS text
  LANGUAGE sql
  STABLE SECURITY DEFINER
  SET search_path TO ''
 AS $function$
-  select public.payroll_contract_text_for(a.event_id, a.person_id, array(select x.shift_id from public.application_shifts x where x.application_id = a.id and x.status = 'accepted'))
+  select public.payroll_contract_text_for_v4(a.event_id, a.person_id, array(select x.shift_id from public.application_shifts x where x.application_id = a.id and x.status = 'accepted'))
   from public.applications a where a.id = p_app
 $function$
 ;
+revoke all on function public.payroll_contract_text_for_v4(uuid, uuid, uuid[]) from public, anon, authenticated;
+
+-- 上一版模板（v4）比新版只多第三條最後一句休息時間，分鐘數是確認當時的活動設定（30–240）。
+-- 給新版全文與已確認的雜湊，逐一補回各種分鐘數的那一句比對；相符就回傳當時的全文，否則 null。
+-- 只差休息那一句才算相符，其他內容（時薪、班次、地點…）有改就不相符。
+CREATE OR REPLACE FUNCTION public.contract_v4_match(p_new text, p_hash text)
+ RETURNS text
+ LANGUAGE plpgsql
+ IMMUTABLE
+ SET search_path TO ''
+AS $function$
+declare b int; c text;
+begin
+  if p_new is null or p_hash is null or position(E'\n四、工資：' in p_new) = 0 then return null; end if;
+  for b in 30..240 loop
+    c := replace(p_new, E'\n四、工資：', E'\n　每日連續工作逾 4 小時，於現場安排休息 ' || b || E' 分鐘，休息時間不計入工時。\n四、工資：');
+    if md5(c) = p_hash then return c; end if;
+  end loop;
+  return null;
+end $function$
+;
+revoke all on function public.contract_v4_match(text, text) from public, anon, authenticated;
+revoke all on function public.payroll_contract_text_v4(uuid) from public, anon, authenticated;
 
 CREATE OR REPLACE FUNCTION public.payroll_contract_text_v2(p_app uuid)
  RETURNS text
@@ -4335,6 +4429,17 @@ AS $function$
 ;
 -- 早退緩衝（2026-12-12）：events.early_grace_minutes（每場活動，預設 0）、attendance.early_grace_minutes（簽退當下的值）
 revoke all on function public.event_early_grace(uuid) from public, anon, authenticated;
+
+CREATE OR REPLACE FUNCTION public.event_ot_grace(p_event uuid)
+ RETURNS integer
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+  select least(60, greatest(0, coalesce((select ot_grace_minutes from public.events where id = p_event), 0))) $function$
+;
+-- 加班門檻（2026-12-14）：events.ot_grace_minutes（每場活動，0–60，預設 0）。超過表定下班不到門檻分鐘數不標記「待核准」，工資照樣算到表定下班
+revoke all on function public.event_ot_grace(uuid) from public, anon, authenticated;
 
 CREATE OR REPLACE FUNCTION public.admin_add_attendance_times(p_token text, p_event uuid, p_national_id text, p_date date, p_in text, p_out text)
  RETURNS jsonb
