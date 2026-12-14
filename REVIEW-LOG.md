@@ -278,3 +278,8 @@
   Sonnet 子代理：同樣找到改休息分鐘讓上一版契約失效（已修）；已修簽到不到 30 分鐘又在門檻內簽退時少了重複掃碼確認（63d2）；63j 改用 left() 比對。不改：門檻不存進出勤紀錄（只影響標記與提示、不影響計薪，調低門檻後門檻內舊紀錄沒有核准按鈕，要核准可先改下班時間）。
   測試：正式庫回滾試跑 migration＋第 40、43、56、62、63 組 PASS（修正前後各一次）。手機版面自動檢查本機沒有 chrome-headless-shell（快取被清），一般 Chrome 最小寬度 500 無法量測；新增欄位在會換行的 .row 內、寬 120px。
   上線（2026-12-14）：套用 migration ot_grace，11 個函式與 functions.sql 一致、新函式不開放 anon；GitHub Pages 已提供新版（出勤設定有加班門檻、devlog 有 v1.70）。另查：正式庫 195 份已確認契約中有 21 份（12/11、12/12 兩場已結束的活動）的雜湊對不上任何版本，用改版前規則也是 21 份，非本次造成；下次這兩場活動有觸發重查時會失效，待 Sean 決定是否追查。
+- 2026-12-15 v1.71 加班門檻補強（排班通同步 v1.70 時審查發現，舊系統同樣有）：admin_set_attendance 已核准的超時改短到門檻內、仍晚於表定下班就保留核准照實際算；trg_event_terms_changed 不再比對 default_break_minutes（改休息不重查契約，避免 v1–v3 舊模板確認的契約失效）；payroll_clock 快速簽退提示在已過表定下班且未核准時寫結算到表定下班。migration 20261215_ot_grace_fix（附 rollback）。
+  Codex（gpt-6.3-astra，medium）：改短後再改長（仍在門檻內）會清掉核准、不滿一分鐘的超時不保留 → 拿掉「不超過上次分鐘數」上限，改為晚於表定下班就保留；63d3 文字為 NULL 會誤過 → coalesce；63n 補驗 clock_out、ok、改長、改回表定下班。Gemini 額度未恢復未用。
+  Sonnet 子代理：同樣找到改短再改長的問題（已修）；快速簽退已核准時提示不對 → 加 ot_approved_at is null；補回滾檔。未修：admin_set_attendance 本來就不更新 out_notice_text（既有行為，只影響列表文字）。
+  測試：正式庫回滾試跑 migration＋第 40、43、56、62、63 組 PASS（修正前後各一次）。
+  上線（2026-12-15）：套用 migration ot_grace_fix，3 個函式 md5 與 functions.sql 一致。

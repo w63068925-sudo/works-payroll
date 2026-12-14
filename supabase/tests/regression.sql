@@ -1721,6 +1721,8 @@ begin
     update public.attendance set clock_out = null, clock_in = now() - interval '10 minutes', sched_out = now() - interval '5 minutes', out_notice = null where id = id63;
     r63 := public.payroll_clock(t63, 'regress-t63', 'out');
     if r63->>'error' is distinct from 'need_ack' or r63->'notice'->>'kind' is distinct from 'quick_out' then fails := fails || ' [63d2 quick out within threshold ' || r63::text || ']'; end if;
+    -- 已過表定下班：提示寫結算到表定下班，不是「現在」
+    if coalesce(r63->'notice'->>'text', '') not like '%結算到表定下班時間%' then fails := fails || ' [63d3 quick out text ' || coalesce(r63->'notice'->>'text', '') || ']'; end if;
     -- 超過門檻（20 分鐘）照舊要確認並標記
     delete from public.attendance where id = id63;
     insert into public.attendance(person_id, event_id, work_date, clock_in, source, sched_in, sched_out) values (p63, e63, d63, now() - interval '2 hours', 'qr', now() - interval '2 hours', now() - interval '20 minutes') returning id into id63;
@@ -1744,6 +1746,26 @@ begin
     if (public.admin_attendance_core(atok, e63))->'rows'->0->>'out_notice' is distinct from 'overtime' then fails := fails || ' [63g approved hidden]'; end if;
     update public.attendance set ot_approved_at = null, ot_approved_by = null, out_notice_minutes = 20 where id = id63;
     if (public.admin_attendance_core(atok, e63))->'rows'->0->>'out_notice' is distinct from 'overtime' then fails := fails || ' [63g over threshold hidden]'; end if;
+    -- 已核准 20 分的超時，後台改短到 10 分（門檻 15 內）：保留核准，照實際下班計薪
+    update public.attendance set clock_out = sched_out + interval '20 minutes', out_notice_minutes = 20, ot_approved_at = now(), ot_approved_by = 'regress' where id = id63;
+    select * into att63 from public.attendance where id = id63;
+    r63 := public.admin_set_attendance(atok, id63, jsonb_build_object('clock_in', to_char(att63.clock_in at time zone 'Asia/Taipei', 'YYYY-MM-DD"T"HH24:MI'), 'clock_out', to_char((att63.sched_out + interval '10 minutes') at time zone 'Asia/Taipei', 'YYYY-MM-DD"T"HH24:MI'), 'break_minutes', 0));
+    select * into att63 from public.attendance where id = id63;
+    if (r63->>'ok')::boolean is not true or att63.ot_approved_at is null or att63.out_notice is distinct from 'overtime' or att63.clock_out <> att63.sched_out + interval '10 minutes'
+       or public.att_pay_out(att63) is distinct from att63.clock_out then fails := fails || ' [63n approved shortened lost ' || r63::text || ']'; end if;
+    -- 再改成 12 分（仍在門檻內、比上次長）：核准照樣保留
+    r63 := public.admin_set_attendance(atok, id63, jsonb_build_object('clock_in', to_char(att63.clock_in at time zone 'Asia/Taipei', 'YYYY-MM-DD"T"HH24:MI'), 'clock_out', to_char((att63.sched_out + interval '12 minutes') at time zone 'Asia/Taipei', 'YYYY-MM-DD"T"HH24:MI'), 'break_minutes', 0));
+    select * into att63 from public.attendance where id = id63;
+    if att63.ot_approved_at is null or public.att_pay_out(att63) is distinct from att63.clock_out then fails := fails || ' [63n2 lengthen within threshold lost approval]'; end if;
+    -- 改到表定下班：沒有超時，核准清掉
+    r63 := public.admin_set_attendance(atok, id63, jsonb_build_object('clock_in', to_char(att63.clock_in at time zone 'Asia/Taipei', 'YYYY-MM-DD"T"HH24:MI'), 'clock_out', to_char(att63.sched_out at time zone 'Asia/Taipei', 'YYYY-MM-DD"T"HH24:MI'), 'break_minutes', 0));
+    select * into att63 from public.attendance where id = id63;
+    if att63.ot_approved_at is not null or att63.out_notice is not null then fails := fails || ' [63n3 at sched_out keeps approval]'; end if;
+    -- 未核准的同樣改到 10 分：不標記、算到表定下班
+    update public.attendance set ot_approved_at = null, ot_approved_by = null, clock_out = sched_out + interval '20 minutes', out_notice_minutes = 20 where id = id63;
+    r63 := public.admin_set_attendance(atok, id63, jsonb_build_object('clock_in', to_char(att63.clock_in at time zone 'Asia/Taipei', 'YYYY-MM-DD"T"HH24:MI'), 'clock_out', to_char((att63.sched_out + interval '10 minutes') at time zone 'Asia/Taipei', 'YYYY-MM-DD"T"HH24:MI'), 'break_minutes', 0));
+    select * into att63 from public.attendance where id = id63;
+    if (r63->>'ok')::boolean is not true or att63.out_notice is not null or public.att_pay_out(att63) is distinct from att63.sched_out then fails := fails || ' [63n unapproved within]'; end if;
     -- 契約：新版沒有休息那一句，上一版有；改休息分鐘不改契約內容
     txtn := public.payroll_contract_text(a63); txt4 := public.payroll_contract_text_v4(a63);
     if txtn is null or txtn like '%安排休息%' or txt4 not like '%安排休息%' or replace(txt4, '　每日連續工作逾 4 小時，於現場安排休息 30 分鐘，休息時間不計入工時。' || E'\n', '') <> txtn then fails := fails || ' [63h template]'; end if;
@@ -1755,6 +1777,12 @@ begin
     insert into public.contract_history(application_id, text, text_hash, accepted_at) values (a63, txt4, md5(txt4), now());
     perform public.contract_recheck_app(a63);
     if (select contract_accepted_at from public.applications where id = a63) is null then fails := fails || ' [63i v4 accepted voided]'; end if;
+    -- 改休息分鐘不觸發重查：更舊版本（內容對不上任何模板的）確認的契約也不會因此失效
+    update public.contract_history set text_hash = md5('older-template') where application_id = a63 and superseded_at is null;
+    update public.events set default_break_minutes = 60 where id = e63;
+    if (select contract_accepted_at from public.applications where id = a63) is null then fails := fails || ' [63p break change rechecks]'; end if;
+    update public.events set default_break_minutes = 30 where id = e63;
+    update public.contract_history set text_hash = md5(txt4) where application_id = a63 and superseded_at is null;
     -- 之後改休息分鐘數：依上一版（寫 30 分鐘）確認的契約仍有效，內容不變
     update public.events set default_break_minutes = 45 where id = e63;
     perform public.contract_recheck_app(a63);

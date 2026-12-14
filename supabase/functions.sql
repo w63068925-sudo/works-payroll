@@ -1033,6 +1033,10 @@ begin
     -- 超過表定下班不到「加班門檻」分鐘不標記（工資照樣算到表定下班）
     if v_out is not null and a.sched_out is not null and v_out >= a.sched_out + make_interval(mins => public.event_ot_grace(a.event_id) + 1) then
       v_ok := 'overtime'; v_out_n := floor(extract(epoch from v_out - a.sched_out) / 60);
+    -- 已核准的超時改短到加班門檻內：仍超過表定下班就保留核准，照實際算（門檻不能讓已核准的工資變少；改得比門檻長時走上面那條，與原本一樣保留核准）
+    elsif v_out is not null and a.sched_out is not null and a.ot_approved_at is not null and a.out_notice = 'overtime'
+        and v_out > a.sched_out then
+      v_ok := 'overtime'; v_out_n := floor(extract(epoch from v_out - a.sched_out) / 60);
     end if;
   end if;
   update public.attendance set clock_in = v_in, clock_out = v_out, break_minutes = v_break,
@@ -1958,8 +1962,10 @@ begin
        and not (v_open.sched_out is not null and v_now >= v_open.sched_out + make_interval(mins => v_og + 1)) then
       v_n := floor(extract(epoch from v_now - v_open.clock_in) / 60);
       return jsonb_build_object('ok', false, 'error', 'need_ack', 'event', e.name, 'notice', jsonb_build_object('kind', 'quick_out', 'minutes', v_n,
-        'text', format('你在 %s 才簽到（%s 分鐘前）。如果剛才只是又掃了一次 QR 碼，請按「先不要」；確定簽退的話，今天的工時會結算到現在。',
-          to_char(v_open.clock_in at time zone 'Asia/Taipei', 'HH24:MI'), v_n))) || public.checkin_state(v_pid, e.id);
+        'text', format('你在 %s 才簽到（%s 分鐘前）。如果剛才只是又掃了一次 QR 碼，請按「先不要」；確定簽退的話，今天的工時會結算到%s。',
+          to_char(v_open.clock_in at time zone 'Asia/Taipei', 'HH24:MI'), v_n,
+          -- 已過表定下班（加班門檻內）：未核准的只算到表定下班
+          case when v_open.sched_out is not null and v_now > v_open.sched_out and v_open.ot_approved_at is null then '表定下班時間 ' || to_char(v_open.sched_out at time zone 'Asia/Taipei', 'HH24:MI') else '現在' end))) || public.checkin_state(v_pid, e.id);
     end if;
     -- 超過表定下班：延長工時需主管核准才計薪；超過不到「加班門檻」分鐘不提示、不標記，工資算到表定下班
     if v_open.sched_out is not null and v_now >= v_open.sched_out + make_interval(mins => v_og + 1) then
@@ -3066,8 +3072,9 @@ AS $function$
 declare r record;
 begin
   if coalesce(new.end_date, new.start_date) < (now() at time zone 'Asia/Taipei')::date then return new; end if;
-  if (new.name, new.location, new.default_hourly_rate, new.default_break_minutes, new.pay_date, new.pay_within_days, new.employer_id, new.pay_method)
-     is distinct from (old.name, old.location, old.default_hourly_rate, old.default_break_minutes, old.pay_date, old.pay_within_days, old.employer_id, old.pay_method) then
+  -- 休息分鐘不寫進契約（2026-12-14 起），改休息不重查：舊版模板寫的是確認當時的休息分鐘，重查會讓已確認的契約失效
+  if (new.name, new.location, new.default_hourly_rate, new.pay_date, new.pay_within_days, new.employer_id, new.pay_method)
+     is distinct from (old.name, old.location, old.default_hourly_rate, old.pay_date, old.pay_within_days, old.employer_id, old.pay_method) then
     if new.pay_method is distinct from old.pay_method then
       update public.applications set contract_accepted_at = null, contract_text = null, updated_at = now() where event_id = new.id and contract_accepted_at is not null;
     end if;
