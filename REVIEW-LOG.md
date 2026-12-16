@@ -283,3 +283,8 @@
   Sonnet 子代理：同樣找到改短再改長的問題（已修）；快速簽退已核准時提示不對 → 加 ot_approved_at is null；補回滾檔。未修：admin_set_attendance 本來就不更新 out_notice_text（既有行為，只影響列表文字）。
   測試：正式庫回滾試跑 migration＋第 40、43、56、62、63 組 PASS（修正前後各一次）。
   上線（2026-12-15）：套用 migration ot_grace_fix，3 個函式 md5 與 functions.sql 一致。
+- 2026-12-16 v1.72 改用排班通，舊系統只能看（Sean 決定今天切換、舊系統保留只能看、之後再轉址）：migration 20261216_moved_freeze（附 rollback）建 system_moved_guard／system_move_freeze／system_move_unfreeze（只有 postgres 能呼叫）。凍結＝public 每張表（sessions、admin_sessions、audit_log 除外）加 before insert/update/delete 與 truncate 觸發器，回 system_moved；people、admins 只准改 failed_logins、locked_until（登入照常，改密碼擋）。凍結時 person_incomplete 回 null（資料不齊的人原本要先補資料才看得到薪資）。web/moved.js：每頁頂端新網址（工讀生帶報名碼到 /staff?c=…，後台與 QR 頁到 /admin），列印不印。測試 supabase/tests/moved_freeze.sql（7 組，回滾）。Gemini 每週額度 0%。
+  Codex（Zook Waifdance，gpt-6.3-astra，medium，約 46k token）：高 3（提示早於鎖住搬家會讓新系統收到的資料被最後一次搬家蓋掉 → 改順序：凍結、搬、鎖之後才上線提示；資料不齊的人看不到舊薪資 → 已修，補 2f、2g；只裝排程不會寄 Email → 舊系統 Email 通知本來就關閉，切換只接 LINE）、中 4（舊證件上傳會先上傳檔案再寫表被擋，留下孤兒檔：不修，量小、舊系統只能看；排程逐家跑含測試公司：雲端測試公司沒設 LINE／Email，不會寄；跨 18:00 漏提醒、LINE 設好前累積提醒：排程等 LINE 設好才裝，必要時只對 WORKS 補排）、低 3（測試漏 authenticated 對 guard：已補；QR 頁提示在置中區塊內：不改，看得到；排程只有靜態檢查：切換後雲端核對 cron.job）。
+  Sonnet 子代理：同樣找到資料不齊看不到薪資（已修）；提示會印進薪資單（已修）；service_role 能解除凍結（已撤權並補測試）；沒開通過密碼的人不能在舊系統開通（不改：到排班通開通）；寫入被擋只顯示連線失敗（不改：頂端已有說明）；凍結要逐表拿鎖（套用時 lock_timeout 5 秒）；建議先停舊 LINE 排程再凍結（照做）。
+  測試：凍結測試修正前 FAIL [2f][2g][6]，修正後 PASS。整份 regression 另有 39q、62a–c 失敗，與本次無關（未凍結時新函式都不生效；62 組之前就記載同敘述讀到舊值的問題），未處理。
+  上線（2026-12-16）：停用 line-notify-tick、line-reminders（active=false）→ 套 migration → system_move_freeze() 凍結 34 張表，實際試寫回 system_moved → 排班通最後一次搬家與核對 → 鎖住 → 推網站提示。

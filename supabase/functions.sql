@@ -2618,7 +2618,9 @@ CREATE OR REPLACE FUNCTION public.person_incomplete(p_person uuid)
  SET search_path TO ''
 AS $function$
   -- 只領現金的人不需要匯款帳戶與存摺
-  select case when docs = '[]'::jsonb and (bank_ok or not need_bank) then null
+  -- 凍結（已改用排班通）時不擋：補資料寫不進去，舊薪資要讓每個人都看得到
+  select case when exists (select 1 from pg_catalog.pg_trigger g where g.tgname = 'system_moved') then null
+    when docs = '[]'::jsonb and (bank_ok or not need_bank) then null
     else jsonb_build_object('docs', docs, 'bank', need_bank and not bank_ok) end
   from (select public.person_missing_docs(p.id, nb.need_bank) docs, nb.need_bank,
       coalesce(p.bank_code,'') ~ '^\d{3}$' and coalesce(p.bank_account,'') ~ '^\d{6,16}$' bank_ok
@@ -5672,3 +5674,53 @@ AS $function$
   from public.event_posts p where p.id = p_post $function$
 ;
 revoke all on function public.post_member_ok(uuid, uuid) from public, anon, authenticated;
+CREATE OR REPLACE FUNCTION public.system_moved_guard()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SET search_path TO ''
+AS $function$
+declare v_keep text[] := array['failed_logins', 'locked_until'];
+begin
+  if tg_op = 'UPDATE' and tg_table_name in ('people', 'admins')
+     and (to_jsonb(new) - v_keep) = (to_jsonb(old) - v_keep) then
+    return new;
+  end if;
+  raise exception 'system_moved' using errcode = 'P0001', hint = 'WORKS 已改用排班通';
+end $function$
+;
+CREATE OR REPLACE FUNCTION public.system_move_freeze()
+ RETURNS integer
+ LANGUAGE plpgsql
+ SET search_path TO ''
+AS $function$
+declare t text; n int := 0;
+begin
+  for t in select c.relname from pg_class c join pg_namespace s on s.oid = c.relnamespace
+           where s.nspname = 'public' and c.relkind = 'r'
+             and c.relname not in ('sessions', 'admin_sessions', 'audit_log')
+           order by 1 loop
+    execute format('drop trigger if exists system_moved on public.%I', t);
+    execute format('create trigger system_moved before insert or update or delete on public.%I for each row execute function public.system_moved_guard()', t);
+    execute format('drop trigger if exists system_moved_truncate on public.%I', t);
+    execute format('create trigger system_moved_truncate before truncate on public.%I for each statement execute function public.system_moved_guard()', t);
+    n := n + 1;
+  end loop;
+  return n;
+end $function$
+;
+CREATE OR REPLACE FUNCTION public.system_move_unfreeze()
+ RETURNS integer
+ LANGUAGE plpgsql
+ SET search_path TO ''
+AS $function$
+declare t text; n int := 0;
+begin
+  for t in select distinct c.relname from pg_trigger g join pg_class c on c.oid = g.tgrelid join pg_namespace s on s.oid = c.relnamespace
+           where s.nspname = 'public' and g.tgname in ('system_moved', 'system_moved_truncate') loop
+    execute format('drop trigger if exists system_moved on public.%I', t);
+    execute format('drop trigger if exists system_moved_truncate on public.%I', t);
+    n := n + 1;
+  end loop;
+  return n;
+end $function$
+;
